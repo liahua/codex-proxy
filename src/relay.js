@@ -1,7 +1,7 @@
 import { ChunkRequestStore, RelaySnapshotStore } from "./chunk-store.js";
 import { createUpstreamRouter } from "./upstream-router.js";
 import { decodeAgyNativeRequest, isAgyNativeRequest, validateAgyNativeMetadata } from "./agy-native.js";
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { errorMessage, logError, serializeError } from "./error-utils.js";
@@ -14,6 +14,7 @@ const UPSTREAM_CONTENT_TYPE_HEADER = "x-relay-upstream-content-type";
 const TRANSFER_ENCODING_ZSTD = "zstd";
 const SNAPSHOT_ID_HEADER = "x-relay-snapshot-id";
 const SNAPSHOT_BODY_SHA256_HEADER = "x-relay-snapshot-body-sha256";
+const AGY_SNAPSHOT_DIR = "agy";
 
 function relayLog(config, event, payload = {}) {
   if (!config.relayDebugLog) {
@@ -562,7 +563,7 @@ async function handleProbeDelay(config, request, response, url) {
 export function createRelayHandlers(config, dependencies) {
   const upstreamRouter = dependencies.upstreamRouter || createUpstreamRouter(config);
   const snapshotCipher = createSnapshotCipher(config);
-  const store = new ChunkRequestStore(config.relayStorageDir, config.relayRequestTtlMs);
+  const store = new ChunkRequestStore(config.relayStorageDir, config.relayRequestTtlMs, [AGY_SNAPSHOT_DIR]);
   function createSnapshotStore(dir) {
     return new RelaySnapshotStore(dir, config.relaySnapshotTtlMs, snapshotCipher, {
       maxSnapshots: config.relayMaxSnapshots,
@@ -574,7 +575,7 @@ export function createRelayHandlers(config, dependencies) {
   // AGY uses its own dictionaries. The Codex snapshot download endpoint never
   // searches them, and the OAuth prelude is excluded from both stores.
   const agySnapshots = config.relayAgyNativeEnabled
-    ? createSnapshotStore(join(config.relayStorageDir, "agy"))
+    ? createSnapshotStore(join(config.relayStorageDir, AGY_SNAPSHOT_DIR))
     : null;
   function requestSnapshotStore(metadata) {
     return isAgyNativeRequest(metadata) ? agySnapshots : snapshotStore;
@@ -862,10 +863,16 @@ export function createRelayHandlers(config, dependencies) {
       let snapshotMetadata = null;
       if (upstream.status >= 200 && upstream.status < 300) {
         const snapshotBody = nativeRequest?.body ?? requestBody;
+        const conversationKey = nativeRequest
+          ? createHmac("sha256", parsed.key)
+              .update("agy-snapshot\0")
+              .update(nativeRequest.headers.get("authorization"))
+              .digest("hex")
+          : conversationKeyOf(requestBody);
         const candidate = {
           snapshotId: `snap_${randomBytes(16).toString("hex")}`,
           createdAt: Date.now(),
-          conversationKey: nativeRequest ? "" : conversationKeyOf(requestBody),
+          conversationKey,
           bodySha256: nativeRequest ? sha256Hex(snapshotBody) : parsed.metadata.bodySha256,
           bodySize: snapshotBody.length,
           targetUrl: requestMetadata.targetUrl
@@ -877,7 +884,7 @@ export function createRelayHandlers(config, dependencies) {
             requestId: body.requestId,
             snapshotId: candidate.snapshotId,
             conversationKey: candidate.conversationKey,
-            bytes: requestBody.length
+            bytes: candidate.bodySize
           });
         } catch (error) {
           relayLog(config, "relay_snapshot_skipped", {
@@ -986,6 +993,7 @@ export function createRelayHandlers(config, dependencies) {
 
   return {
     snapshotStats: () => snapshotStore.stats(),
+    agySnapshotStats: () => agySnapshots?.stats(),
 
     async maybeHandle(request, response, url) {
       // One wire protocol. The payload is always the whole request body,

@@ -161,8 +161,6 @@ class CodexChunkRelayAddon:
         self.max_snapshot_bytes = env_int("CHUNK_RELAY_MAX_SNAPSHOT_BYTES", 256 * 1024 * 1024)
         self.zstd_level = env_int("CHUNK_RELAY_ZSTD_LEVEL", 3)
         self.relay_ssl_verify = env_bool("CHUNK_RELAY_SSL_VERIFY", False)
-        if self.agy_native_enabled and not self.relay_ssl_verify:
-            raise ValueError("AGY relay requires CHUNK_RELAY_SSL_VERIFY=true")
 
         self.output_file = os.getenv("MITM_RECORD_OUTPUT_FILE", "").strip()
         self.body_max_bytes = env_int("MITM_RECORD_BODY_MAX_BYTES", 0)
@@ -1187,8 +1185,10 @@ class CodexChunkRelayAddon:
         agy_native = self.is_agy_native_request(flow)
         body = (flow.request.raw_content or b"") if agy_native else self.decoded_request_body(flow)
         request_id = uuid.uuid4().hex
-        body_obj = None if agy_native else self.parse_json_body_object(body)
-        conversation_key = self.conversation_key(body_obj)
+        target_key = self.target_key(flow)
+        conversation_key = (
+            target_key if agy_native else self.conversation_key(self.parse_json_body_object(body))
+        )
 
         try:
             self.log_intercept_decision(flow)
@@ -1198,7 +1198,7 @@ class CodexChunkRelayAddon:
             # restarted, the Codex session did not). Fetch it back so a restart
             # costs one download, not a full cold upload. Adopted on the event
             # loop to keep self.snapshots single-threaded.
-            if base is None and conversation_key and self.fetch_remote_base_enabled:
+            if not agy_native and base is None and conversation_key and self.fetch_remote_base_enabled:
                 remote = await asyncio.to_thread(self.fetch_remote_base, flow, conversation_key)
                 if remote:
                     self.remember_snapshot(remote)
@@ -1212,13 +1212,16 @@ class CodexChunkRelayAddon:
                 self.upload_with_rebase, request_id, body, flow, base
             )
 
+            target_url = flow.request.pretty_url
+            self.rewrite_flow(flow, request_id)
+            flow.metadata["relay_request_id"] = request_id
             self.pending_snapshots[request_id] = {
-                "target_key": self.target_key(flow),
-                "target_url": flow.request.pretty_url,
+                "target_key": target_key,
+                "target_url": target_url,
                 "conversation_key": conversation_key,
                 "body": body,
+                "base_snapshot_id": stats["base_snapshot_id"],
             }
-            self.rewrite_flow(flow, request_id)
 
             ratio = stats["body_bytes"] / max(1, stats["wire_bytes"])
             ctx.log.info(
@@ -1482,14 +1485,6 @@ class CodexChunkRelayAddon:
             flow.response.headers[key] = value
         flow.response.content = b"".join(plaintext_chunks)
 
-    def relay_request_id_from_rewritten_flow(self, flow: http.HTTPFlow) -> str:
-        try:
-            payload = json.loads((flow.request.raw_content or b"{}").decode("utf-8"))
-        except Exception:
-            return ""
-        value = payload.get("requestId") if isinstance(payload, dict) else ""
-        return value if isinstance(value, str) else ""
-
     def maybe_record_delta_snapshot(self, flow: http.HTTPFlow) -> None:
         """Both sides only adopt a snapshot the relay actually stored."""
         if not flow.response:
@@ -1499,7 +1494,7 @@ class CodexChunkRelayAddon:
         if not snapshot_id or not snapshot_body_sha256:
             return
 
-        request_id = self.relay_request_id_from_rewritten_flow(flow)
+        request_id = flow.metadata.get("relay_request_id")
         pending = self.pending_snapshots.pop(request_id, None)
         if not pending:
             return
@@ -1534,6 +1529,16 @@ class CodexChunkRelayAddon:
     def response(self, flow: http.HTTPFlow) -> None:
         self.maybe_decrypt_v2_response(flow)
         self.maybe_record_delta_snapshot(flow)  # no-op when responseheaders already did it
+        pending = self.pending_snapshots.pop(flow.metadata.get("relay_request_id"), None)
+        if pending and pending["base_snapshot_id"] and flow.response.status_code == 409:
+            payload = self.parse_json_body_object(self.response_body_bytes(flow)) or {}
+            error = payload.get("error")
+            if (
+                isinstance(error, dict)
+                and error.get("code") == "base_snapshot_unavailable"
+                and error.get("baseSnapshotId") == pending["base_snapshot_id"]
+            ):
+                self.drop_snapshot(pending["base_snapshot_id"])
         self.maybe_log_error_summary(flow)
         self.append_log(
             {
@@ -1553,6 +1558,7 @@ class CodexChunkRelayAddon:
         self._print_http_details(flow)
 
     def error(self, flow: http.HTTPFlow) -> None:
+        self.pending_snapshots.pop(flow.metadata.get("relay_request_id"), None)
         # A reset mid-stream would leave the client with a partial response, so
         # record how much it had and whether the terminal SSE event arrived.
         if flow.metadata.get("relay_response_streaming"):

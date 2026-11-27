@@ -6,9 +6,10 @@ function chunkFilename(index) {
 }
 
 export class ChunkRequestStore {
-  constructor(baseDir, ttlMs) {
+  constructor(baseDir, ttlMs, reservedDirs = []) {
     this.baseDir = baseDir;
     this.ttlMs = ttlMs;
+    this.reservedDirs = new Set(["snapshots", ...reservedDirs]);
   }
 
   requestDir(requestId) {
@@ -27,7 +28,7 @@ export class ChunkRequestStore {
     await this.ensureBaseDir();
     const now = Date.now();
     for (const entry of await readdir(this.baseDir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name === "snapshots") {
+      if (!entry.isDirectory() || this.reservedDirs.has(entry.name)) {
         continue;
       }
       const dir = join(this.baseDir, entry.name);
@@ -242,18 +243,32 @@ export class RelaySnapshotStore {
   }
 
   async hasSnapshot(snapshotId) {
-    return (await this.loadIndex()).has(snapshotId);
+    const index = await this.loadIndex();
+    if (!index.has(snapshotId)) return false;
+    try {
+      await Promise.all([stat(this.metadataPath(snapshotId)), stat(this.bodyPath(snapshotId))]);
+      return true;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      index.delete(snapshotId);
+      return false;
+    }
   }
 
   async getSnapshot(snapshotId) {
-    const [metadataRaw, storedBody] = await Promise.all([
-      readFile(this.metadataPath(snapshotId), "utf8"),
-      readFile(this.bodyPath(snapshotId))
-    ]);
-    return {
-      metadata: JSON.parse(metadataRaw),
-      body: this.cipher ? this.cipher.open(storedBody.toString("utf8")) : storedBody
-    };
+    try {
+      const [metadataRaw, storedBody] = await Promise.all([
+        readFile(this.metadataPath(snapshotId), "utf8"),
+        readFile(this.bodyPath(snapshotId))
+      ]);
+      return {
+        metadata: JSON.parse(metadataRaw),
+        body: this.cipher ? this.cipher.open(storedBody.toString("utf8")) : storedBody
+      };
+    } catch (error) {
+      if (error.code === "ENOENT") this.index?.delete(snapshotId);
+      throw error;
+    }
   }
 
   /** Newest snapshot id for a conversation, or "" when the store has none. */

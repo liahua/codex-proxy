@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
@@ -99,7 +99,8 @@ function createRelayClient(baseUrl, { secret = SECRET, keyId = "default" } = {})
    * something other than what the relay will use, to prove the relay refuses
    * to forward a body it cannot verify.
    */
-  async function send(requestId, bodyBuffer, { base = null, chunkSize = 1 << 20, headers = {}, path, targetUrl } = {}) {
+  async function send(requestId, bodyBuffer, options = {}) {
+    const { base = null, chunkSize = 1 << 20, headers = {}, path, targetUrl, beforeComplete } = options;
     const payload = base
       ? zstdCompressSync(bodyBuffer, { dictionary: base.dictionary })
       : zstdCompressSync(bodyBuffer);
@@ -158,6 +159,7 @@ function createRelayClient(baseUrl, { secret = SECRET, keyId = "default" } = {})
       );
     }
 
+    await beforeComplete?.();
     const response = await fetch(`${baseUrl}/relay/v5/request/complete`, {
       method: "POST",
       headers: { ...authHeaders, "content-type": "application/json" },
@@ -208,7 +210,7 @@ function createRelayServer(overrides = {}) {
   return createRelayHandlers(
     {
       relayStorageDir: overrides.relayStorageDir,
-      relayRequestTtlMs: 60_000,
+      relayRequestTtlMs: overrides.relayRequestTtlMs ?? 60_000,
       relaySnapshotTtlMs: overrides.relaySnapshotTtlMs ?? 60_000,
       relaySharedSecret: overrides.relaySharedSecret ?? SECRET,
       relayEncryptionKeys: overrides.relayEncryptionKeys ?? { default: TEST_KEY_B64 },
@@ -271,7 +273,7 @@ async function withRelay(overrides, run, upstreamFactory) {
   };
 
   try {
-    await run({ baseUrl, captured, storageDir, client: createRelayClient(baseUrl) });
+    await run({ baseUrl, captured, storageDir, client: createRelayClient(baseUrl), relayHandlers });
   } finally {
     globalThis.fetch = originalFetch;
     await new Promise((resolve, reject) => {
@@ -281,24 +283,26 @@ async function withRelay(overrides, run, upstreamFactory) {
   }
 }
 
-test("native AGY sends the original body and bearer to Google and reuses a body-only dictionary", async () => {
+const agyRoute = { path: "/agy", targetUrl: "https://agy.invalid/agy", chunkSize: 768 };
+
+function agyPayload(body, path = "/v1internal:streamGenerateContent?alt=sse", bearer = "native-test-oauth") {
+  const prelude = Buffer.from(JSON.stringify([path, {
+    authorization: `Bearer ${bearer}`,
+    "content-type": "application/json",
+    "x-untrusted": "discard"
+  }]));
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(prelude.length);
+  return Buffer.concat([length, prelude, body]);
+}
+
+test("native AGY preserves its body-only dictionary through request cleanup", async () => {
   await withRelay({ relayUpstreamMode: "cpa", cpaBaseUrl: "http://cpa.local", relayAgyNativeEnabled: true },
     async ({ client, captured, storageDir }) => {
-      const route = { path: "/agy", targetUrl: "https://agy.invalid/agy", chunkSize: 768 };
       const first = Buffer.from(JSON.stringify({ model: "gemini-4-neon-high", input: randomBytes(4096).toString("hex") }));
       const second = Buffer.concat([first.subarray(0, -1), Buffer.from(',"next":true}')]);
-      function payload(body, path = "/v1internal:streamGenerateContent?alt=sse") {
-        const prelude = Buffer.from(JSON.stringify([path, {
-          authorization: "Bearer native-test-oauth",
-          "content-type": "application/json",
-          "x-untrusted": "discard"
-        }]));
-        const length = Buffer.alloc(4);
-        length.writeUInt32BE(prelude.length);
-        return Buffer.concat([length, prelude, body]);
-      }
 
-      const cold = await client.send("agy-cold", payload(first), route);
+      const cold = await client.send("agy-cold", agyPayload(first), agyRoute);
       assert.equal(cold.decoded.body, "data: ok\n\n");
       assert.ok(cold.chunks.length > 1);
       const snapshotId = cold.response.headers.get("x-relay-snapshot-id");
@@ -306,12 +310,19 @@ test("native AGY sends the original body and bearer to Google and reuses a body-
       assert.deepEqual(await readdir(join(storageDir, "agy", "snapshots")), [snapshotId]);
       assert.equal((await client.fetchBase("codex", { allowCrossConversation: true })).status, 404);
 
-      const delta = await client.send("agy-delta", payload(second), {
-        ...route,
+      const expired = new Date(Date.now() - 120_000);
+      const oldRequestDir = join(storageDir, "old-upload");
+      await mkdir(oldRequestDir);
+      await utimes(oldRequestDir, expired, expired);
+      await utimes(join(storageDir, "agy"), expired, expired);
+
+      const delta = await client.send("agy-delta", agyPayload(second), {
+        ...agyRoute,
         base: { snapshotId, dictionary: first }
       });
       assert.equal(delta.decoded.body, "data: ok\n\n");
       assert.equal(delta.chunks.length, 1);
+      assert.ok(!(await readdir(storageDir)).includes("old-upload"));
       assert.deepEqual(captured.map((request) => request.body), [first, second]);
       for (const request of captured) {
         assert.equal(request.url, "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
@@ -320,10 +331,50 @@ test("native AGY sends the original body and bearer to Google and reuses a body-
         assert.equal(request.redirect, "error");
       }
 
-      const rejected = await client.send("agy-invalid-route", payload(first, "//example.com"), route);
+      const rejected = await client.send("agy-invalid-route", agyPayload(first, "//example.com"), agyRoute);
       assert.equal(rejected.response.status, 400);
       assert.equal(captured.length, 2);
     });
+});
+
+test("native AGY applies retention separately to each credential", async () => {
+  await withRelay({ relayAgyNativeEnabled: true, relayKeepPerConversation: 2 },
+    async ({ client, storageDir, relayHandlers }) => {
+      const snapshots = [];
+      for (const [index, bearer] of ["one", "two", "one", "one"].entries()) {
+        const body = Buffer.from(JSON.stringify({ turn: index }));
+        const result = await client.send(`agy-turn-${index}`, agyPayload(body, undefined, bearer), agyRoute);
+        assert.equal(result.response.status, 200);
+        snapshots.push(result.response.headers.get("x-relay-snapshot-id"));
+      }
+      const stored = await readdir(join(storageDir, "agy", "snapshots"));
+      assert.deepEqual(stored.sort(), snapshots.slice(1).sort());
+      assert.equal((await relayHandlers.agySnapshotStats()).conversations, 2);
+      assert.equal((await relayHandlers.snapshotStats()).snapshots, 0);
+    });
+});
+
+test("an AGY dictionary lost during upload is rejected and removed from the index", async () => {
+  await withRelay({ relayAgyNativeEnabled: true }, async ({ client, storageDir, captured, relayHandlers }) => {
+    const body = Buffer.from(JSON.stringify({ model: "gemini-4-neon-high" }));
+    const cold = await client.send("agy-lost-cold", agyPayload(body), agyRoute);
+    const snapshotId = cold.response.headers.get("x-relay-snapshot-id");
+    const base = { snapshotId, dictionary: body };
+    const lost = await client.send("agy-lost-delta", agyPayload(body), {
+      ...agyRoute,
+      base,
+      beforeComplete: () => rm(join(storageDir, "agy", "snapshots", snapshotId, "body.bin"))
+    });
+    assert.equal(lost.init.status, 202);
+    assert.equal(lost.response.status, 409);
+    assert.equal(JSON.parse(lost.decoded.body).error.code, "base_snapshot_unavailable");
+    assert.equal((await relayHandlers.agySnapshotStats()).snapshots, 0);
+
+    const stale = await client.send("agy-lost-again", agyPayload(body), { ...agyRoute, base });
+    assert.equal(stale.init.status, 409);
+    assert.equal(stale.chunks.length, 0);
+    assert.equal(captured.length, 1);
+  });
 });
 
 test("native AGY is rejected at init until enabled", async () => {

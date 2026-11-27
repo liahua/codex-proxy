@@ -15,7 +15,7 @@ INTERNAL_LOG_FILE="${MITM_INTERNAL_LOG_FILE:-}"
 set -- --ssl-insecure
 case "$(printf '%s' "${CHUNK_RELAY_AGY_NATIVE_ENABLED:-false}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes|on)
-    set -- --set connection_strategy=lazy
+    set -- "$@" --set connection_strategy=lazy
     ;;
 esac
 

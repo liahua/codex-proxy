@@ -75,6 +75,8 @@ curl https://codex.liahuas.top/healthz
 | `CPA_FORCE_MODEL` | 强制所有请求使用某个 model（可选） |
 | `CPA_STRIP_TOOL_NAMES` | 剥离与 CPA 注入的 hosted tool 冲突的客户端工具，默认 `image_gen` |
 | `CPA_DROP_UNMATCHED` | 非 Codex 流量（遥测等）直接丢弃，不外发 |
+| `RELAY_AGY_NATIVE_ENABLED` | 允许原生 AGY 推理请求直接转发到 Google，默认关闭 |
+| `RELAY_UPSTREAM_SSL_VERIFY` | 校验服务端到上游的 TLS 证书。启用 AGY 时设为 `true` |
 | `RELAY_SNAPSHOT_KEY_ID` | 快照落盘加密用的 key id，默认取 `RELAY_ENCRYPTION_KEYS` 的第一个 |
 | `RELAY_KEEP_PER_CONVERSATION` | 每个会话保留几份快照，默认 `5`（少于 2 会让客户端必然 409） |
 | `RELAY_MAX_SNAPSHOTS` | 快照总数上限，默认 `500` |
@@ -183,6 +185,8 @@ ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authenticatio
 | `CHUNK_RELAY_SNAPSHOT_TTL_SECONDS` | 本地快照保留时长 | `86400` |
 | `CHUNK_RELAY_ZSTD_LEVEL` | zstd 压缩级别 | `3` |
 | `CHUNK_RELAY_MATCH_HOSTS` | 拦截哪些 host，就是中继自己的域名 | `codex.liahuas.top` |
+| `CHUNK_RELAY_AGY_NATIVE_ENABLED` | 截获原生 AGY 模型推理请求并接入分片 | `false` |
+| `CHUNK_RELAY_SSL_VERIFY` | 校验客户端上传分片时看到的 relay TLS 证书 | `false` |
 
 ---
 
@@ -208,7 +212,7 @@ docker compose -f deploy/docker-compose.yml up -d --build codex-relay
 
 ```dotenv
 CHUNK_RELAY_AGY_NATIVE_ENABLED=true
-CHUNK_RELAY_SSL_VERIFY=true
+CHUNK_RELAY_SSL_VERIFY=false
 CHUNK_RELAY_CHUNK_SIZE_BYTES=20480
 ```
 
@@ -221,6 +225,8 @@ docker compose -f client/docker-compose.yml up -d --build codex-mitm
 
 MITM 默认在这台客户端的 `127.0.0.1:15334` 监听。把
 `client/mitm-conf/mitmproxy-ca-cert.pem` 加入 AGY 运行环境的 CA 信任链。
+`CHUNK_RELAY_SSL_VERIFY=false` 让客户端的分片上传跳过上游证书校验，与 MITM 的转发行为一致。
+到 relay 仍使用 HTTPS，AGY 仍校验本地 MITM 的证书。
 在 Linux 或 WSL2 可以从仓库根目录生成合并后的 CA 文件，并只给本次 AGY 进程设置代理。
 
 ```bash
@@ -235,6 +241,8 @@ agy -p 'Reply exactly NEON_OK' --model gemini-4-neon-high
 登录、模型列表和额度查询仍由客户端访问 Google。使用当前订阅里可选的模型进行验证。
 
 AGY 的 OAuth 授权头随加密分片传输。快照只保留请求体，和 Codex 快照分别存储。
+客户端对同一 OAuth 凭证只保留一份 AGY 快照，服务端按同一凭证执行快照保留上限。
+启用 AGY 后，`/healthz` 的 `agySnapshots` 显示快照数量、分组数量和落盘字节数。
 在同一个本地 MITM 进程里可使用增量压缩。重启本地 MITM 后，AGY 的首次请求从完整请求体开始。
 Docker 实验复用了已有登录，公司网络里的首次登录和实际网关连通性需要现场验证。
 

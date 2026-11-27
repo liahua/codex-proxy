@@ -58,7 +58,8 @@ const server = createServer(async (request, response) => {
         relayStorageDir: config.relayStorageDir,
         relayOnlyReady: true,
         upstreamMode: config.relayUpstreamMode,
-        snapshots: await relayHandlers.snapshotStats()
+        snapshots: await relayHandlers.snapshotStats(),
+        agySnapshots: await relayHandlers.agySnapshotStats()
       });
       return;
     }
