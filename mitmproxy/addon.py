@@ -43,6 +43,11 @@ RESPONSE_FRAME_PROTOCOL = "aes-256-gcm-frame-v1"
 RESPONSE_ENCRYPTED_HEADER = "x-relay-response-encrypted"
 UPSTREAM_STATUS_HEADER = "x-relay-upstream-status"
 UPSTREAM_CONTENT_TYPE_HEADER = "x-relay-upstream-content-type"
+AGY_HOST = "daily-cloudcode-pa.googleapis.com"
+AGY_PATH = "/v1internal:streamGenerateContent"
+AGY_RELAY_PATH = "/agy"
+AGY_RELAY_TARGET = f"https://agy.invalid{AGY_RELAY_PATH}"
+AGY_HEADERS = {"authorization", "content-type", "content-encoding", "user-agent", "accept"}
 INTERNAL_CONTENT_ENCODING_GZIP = "gzip"
 DEFAULT_SCHEME_PORTS = {
     "http": 80,
@@ -133,6 +138,7 @@ def canonicalize_url(env_name: str, url: str, allowed_schemes: set[str]) -> str:
 class CodexChunkRelayAddon:
     def __init__(self):
         self.enabled = env_bool("CHUNK_RELAY_ENABLED", True)
+        self.agy_native_enabled = env_bool("CHUNK_RELAY_AGY_NATIVE_ENABLED", False)
         relay_base_url = os.getenv("CHUNK_RELAY_BASE_URL", "").strip().rstrip("/")
         self.relay_base_url = (
             canonicalize_url("CHUNK_RELAY_BASE_URL", relay_base_url, {"http", "https"}).rstrip("/")
@@ -155,6 +161,8 @@ class CodexChunkRelayAddon:
         self.max_snapshot_bytes = env_int("CHUNK_RELAY_MAX_SNAPSHOT_BYTES", 256 * 1024 * 1024)
         self.zstd_level = env_int("CHUNK_RELAY_ZSTD_LEVEL", 3)
         self.relay_ssl_verify = env_bool("CHUNK_RELAY_SSL_VERIFY", False)
+        if self.agy_native_enabled and not self.relay_ssl_verify:
+            raise ValueError("AGY relay requires CHUNK_RELAY_SSL_VERIFY=true")
 
         self.output_file = os.getenv("MITM_RECORD_OUTPUT_FILE", "").strip()
         self.body_max_bytes = env_int("MITM_RECORD_BODY_MAX_BYTES", 0)
@@ -587,6 +595,17 @@ class CodexChunkRelayAddon:
             return False
         return True
 
+    def is_agy_native_request(self, flow: http.HTTPFlow) -> bool:
+        request = flow.request
+        return (
+            self.agy_native_enabled
+            and request.method == "POST"
+            and request.scheme == "https"
+            and request.host.lower().rstrip(".") == AGY_HOST
+            and request.port == 443
+            and request.path.split("?", 1)[0] == AGY_PATH
+        )
+
     def relay_ready_for_http(self) -> bool:
         return self.enabled and bool(self.relay_base_url)
 
@@ -697,6 +716,10 @@ class CodexChunkRelayAddon:
         return body_obj
 
     def target_key(self, flow: http.HTTPFlow) -> str:
+        if self.is_agy_native_request(flow):
+            credential = flow.request.headers.get("authorization", "")
+            account_scope = self.sha256_hex(credential.encode("utf-8"))
+            return f"POST {AGY_RELAY_TARGET} {account_scope}"
         return f"{flow.request.method.upper()} {flow.request.pretty_url}"
 
     # ---- snapshot bookkeeping -------------------------------------------------
@@ -925,15 +948,23 @@ class CodexChunkRelayAddon:
         The base snapshot id travels inside the encrypted init envelope so the
         relay can reject a stale base before any chunk is uploaded.
         """
+        agy_native = self.is_agy_native_request(flow)
+        if agy_native:
+            headers = self.build_forward_headers(flow)
+            headers = {name: value for name, value in headers.items() if name in AGY_HEADERS}
+            native_metadata = json.dumps(
+                [flow.request.path, headers], separators=(",", ":")
+            ).encode("utf-8")
+            body = struct.pack("!I", len(native_metadata)) + native_metadata + body
         payload, base_snapshot_id = self.compress_body(body, base)
         chunk_count = max(1, math.ceil(len(payload) / self.chunk_size_bytes))
 
         metadata = {
             "version": "v5",
             "method": flow.request.method.upper(),
-            "path": flow.request.path,
-            "targetUrl": flow.request.pretty_url,
-            "headers": self.build_json_forward_headers(flow),
+            "path": AGY_RELAY_PATH if agy_native else flow.request.path,
+            "targetUrl": AGY_RELAY_TARGET if agy_native else flow.request.pretty_url,
+            "headers": {} if agy_native else self.build_json_forward_headers(flow),
             "relayTransferEncoding": "zstd",
             "bodySize": len(body),
             "bodySha256": self.sha256_hex(body),
@@ -1153,9 +1184,10 @@ class CodexChunkRelayAddon:
             return retry_id, self.upload_request(retry_id, body, flow, None)
 
     async def relay_http_flow(self, flow: http.HTTPFlow) -> None:
-        body = self.decoded_request_body(flow)
+        agy_native = self.is_agy_native_request(flow)
+        body = (flow.request.raw_content or b"") if agy_native else self.decoded_request_body(flow)
         request_id = uuid.uuid4().hex
-        body_obj = self.parse_json_body_object(body)
+        body_obj = None if agy_native else self.parse_json_body_object(body)
         conversation_key = self.conversation_key(body_obj)
 
         try:
@@ -1237,6 +1269,15 @@ class CodexChunkRelayAddon:
 
     async def handle_request_flow(self, flow: http.HTTPFlow) -> None:
         host = (flow.request.host or "").lower()
+        if self.agy_native_enabled and host.rstrip(".") == AGY_HOST:
+            if self.is_agy_native_request(flow):
+                if self.relay_ready_for_http():
+                    await self.relay_http_flow(flow)
+                else:
+                    flow.response = http.Response.make(503, b"AGY relay is unavailable.")
+            else:
+                self.pass_through_flow(flow)
+            return
         if not self.host_matches(host):
             self.pass_through_flow(flow)
             return

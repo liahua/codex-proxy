@@ -12,6 +12,12 @@ UPSTREAM_PROXY="${MITM_UPSTREAM_PROXY:-}"
 MODE="${MITM_MODE:-regular}"
 ADDON_MODE="${MITM_ADDON_MODE:-relay}"
 INTERNAL_LOG_FILE="${MITM_INTERNAL_LOG_FILE:-}"
+set -- --ssl-insecure
+case "$(printf '%s' "${CHUNK_RELAY_AGY_NATIVE_ENABLED:-false}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on)
+    set -- --set connection_strategy=lazy
+    ;;
+esac
 
 export MITM_RECORD_OUTPUT_FILE="${MITM_RECORD_OUTPUT_FILE:-$LOG_FILE}"
 export MITM_ERROR_LOG_FILE="$ERROR_LOG_FILE"
@@ -49,7 +55,7 @@ if [ -n "$INTERNAL_LOG_FILE" ]; then
     --listen-host "$LISTEN_HOST" \
     --listen-port "$LISTEN_PORT" \
     --mode "$MODE" \
-    --ssl-insecure \
+    "$@" \
     -s "$ADDON_SCRIPT" \
     >>"$INTERNAL_LOG_FILE" 2>&1
 else
@@ -59,6 +65,6 @@ else
     --listen-host "$LISTEN_HOST" \
     --listen-port "$LISTEN_PORT" \
     --mode "$MODE" \
-    --ssl-insecure \
+    "$@" \
     -s "$ADDON_SCRIPT"
 fi

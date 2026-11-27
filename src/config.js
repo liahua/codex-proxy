@@ -80,6 +80,7 @@ export function loadConfig() {
     relayMaxSnapshotBytes: asNumber(process.env.RELAY_MAX_SNAPSHOT_BYTES, 2 * 1024 * 1024 * 1024),
     relayKeepPerConversation: asNumber(process.env.RELAY_KEEP_PER_CONVERSATION, 5),
     relayUpstreamSslVerify: asBoolean(process.env.RELAY_UPSTREAM_SSL_VERIFY, false),
+    relayAgyNativeEnabled: asBoolean(process.env.RELAY_AGY_NATIVE_ENABLED, false),
     relayDebugLog: asBoolean(process.env.RELAY_DEBUG_LOG, false),
     relayDebugLogBody: asBoolean(process.env.RELAY_DEBUG_LOG_BODY, false),
     relayDebugBodyMaxBytes: asNumber(process.env.RELAY_DEBUG_BODY_MAX_BYTES, 2048),

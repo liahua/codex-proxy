@@ -5,6 +5,9 @@ import { createRelayHandlers } from "./relay.js";
 import { createUpstreamRouter } from "./upstream-router.js";
 
 const config = loadConfig();
+if (config.relayAgyNativeEnabled && !config.relayUpstreamSslVerify) {
+  throw new Error("Native AGY routing requires RELAY_UPSTREAM_SSL_VERIFY=true");
+}
 if (!config.relayUpstreamSslVerify) {
   process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
 }

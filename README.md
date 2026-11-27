@@ -186,6 +186,25 @@ ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authenticatio
 
 ---
 
+## Antigravity CLI（AGY）
+
+AGY 可以使用自己的 Google 登录，把发往 `daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent`
+的推理请求接入同一套 v5 分片。relay 重组后直接请求 Google。登录、模型列表和额度查询仍走客户端的常规网络路径。
+
+1. 先更新 relay。在 `deploy/.env` 设置 `RELAY_AGY_NATIVE_ENABLED=true` 和
+   `RELAY_UPSTREAM_SSL_VERIFY=true`，然后在 `deploy/` 执行 `docker compose up -d --build codex-relay`。
+2. 更新客户端。在 `client/codex-relay.env` 设置 `CHUNK_RELAY_AGY_NATIVE_ENABLED=true` 和
+   `CHUNK_RELAY_SSL_VERIFY=true`，然后在 `client/` 执行 `docker compose up -d --build codex-mitm`。
+   如果出口要求每个 HTTP 请求体小于 1 KB，可设 `CHUNK_RELAY_CHUNK_SIZE_BYTES=768`。
+3. 把本地 MITM CA 加入 AGY 运行环境的 CA 信任链，并以
+   `HTTPS_PROXY=http://127.0.0.1:15334` 启动 AGY。设置
+   `NO_PROXY=localhost,127.0.0.1,::1` 以保留本地登录回调。选用已有订阅允许的模型，例如
+   `agy -p 'Reply with NEON_OK' --model gemini-4-neon-high`。
+
+AGY 的 OAuth 授权头随加密分片传输。快照只保留请求体，和 Codex 快照分别存储。
+在同一个本地 MITM 进程里可使用增量压缩。重启本地 MITM 后，AGY 的首次请求从完整请求体开始。
+Docker 实验复用了已有登录，公司网络里的首次登录和实际网关连通性需要现场验证。
+
 ## 三、协议（v5）
 
 只有一条路径，没有明文模式，也没有降级：客户端没有 key 直接启动失败。

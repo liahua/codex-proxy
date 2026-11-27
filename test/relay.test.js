@@ -217,6 +217,7 @@ function createRelayServer(overrides = {}) {
       relayKeepPerConversation: overrides.relayKeepPerConversation ?? 5,
       relayDebugLog: false,
       relayUpstreamMode: overrides.relayUpstreamMode ?? "passthrough",
+      relayAgyNativeEnabled: overrides.relayAgyNativeEnabled ?? false,
       cpaBaseUrl: overrides.cpaBaseUrl ?? "",
       cpaApiKey: overrides.cpaApiKey ?? "",
       cpaModelMap: overrides.cpaModelMap ?? {},
@@ -260,6 +261,7 @@ async function withRelay(overrides, run, upstreamFactory) {
     captured.push({
       url: String(url),
       method: init.method,
+      redirect: init.redirect,
       headers: Object.fromEntries(new Headers(init.headers).entries()),
       body: init.body ? Buffer.from(init.body) : Buffer.alloc(0)
     });
@@ -278,6 +280,62 @@ async function withRelay(overrides, run, upstreamFactory) {
     await rm(storageDir, { recursive: true, force: true });
   }
 }
+
+test("native AGY sends the original body and bearer to Google and reuses a body-only dictionary", async () => {
+  await withRelay({ relayUpstreamMode: "cpa", cpaBaseUrl: "http://cpa.local", relayAgyNativeEnabled: true },
+    async ({ client, captured, storageDir }) => {
+      const route = { path: "/agy", targetUrl: "https://agy.invalid/agy", chunkSize: 768 };
+      const first = Buffer.from(JSON.stringify({ model: "gemini-4-neon-high", input: randomBytes(4096).toString("hex") }));
+      const second = Buffer.concat([first.subarray(0, -1), Buffer.from(',"next":true}')]);
+      function payload(body, path = "/v1internal:streamGenerateContent?alt=sse") {
+        const prelude = Buffer.from(JSON.stringify([path, {
+          authorization: "Bearer native-test-oauth",
+          "content-type": "application/json",
+          "x-untrusted": "discard"
+        }]));
+        const length = Buffer.alloc(4);
+        length.writeUInt32BE(prelude.length);
+        return Buffer.concat([length, prelude, body]);
+      }
+
+      const cold = await client.send("agy-cold", payload(first), route);
+      assert.equal(cold.decoded.body, "data: ok\n\n");
+      assert.ok(cold.chunks.length > 1);
+      const snapshotId = cold.response.headers.get("x-relay-snapshot-id");
+      assert.equal(cold.response.headers.get("x-relay-snapshot-body-sha256"), sha256Hex(first));
+      assert.deepEqual(await readdir(join(storageDir, "agy", "snapshots")), [snapshotId]);
+      assert.equal((await client.fetchBase("codex", { allowCrossConversation: true })).status, 404);
+
+      const delta = await client.send("agy-delta", payload(second), {
+        ...route,
+        base: { snapshotId, dictionary: first }
+      });
+      assert.equal(delta.decoded.body, "data: ok\n\n");
+      assert.equal(delta.chunks.length, 1);
+      assert.deepEqual(captured.map((request) => request.body), [first, second]);
+      for (const request of captured) {
+        assert.equal(request.url, "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
+        assert.equal(request.headers.authorization, "Bearer native-test-oauth");
+        assert.equal(request.headers["x-untrusted"], undefined);
+        assert.equal(request.redirect, "error");
+      }
+
+      const rejected = await client.send("agy-invalid-route", payload(first, "//example.com"), route);
+      assert.equal(rejected.response.status, 400);
+      assert.equal(captured.length, 2);
+    });
+});
+
+test("native AGY is rejected at init until enabled", async () => {
+  await withRelay({}, async ({ client, captured }) => {
+    const result = await client.send("agy-disabled", Buffer.from("unreachable"), {
+      path: "/agy", targetUrl: "https://agy.invalid/agy"
+    });
+    assert.equal(result.init.status, 400);
+    assert.match(result.initBody.error.message, /native AGY relay is disabled/);
+    assert.equal(captured.length, 0);
+  });
+});
 
 /**
  * A Codex-shaped body whose turns are individually incompressible, so a

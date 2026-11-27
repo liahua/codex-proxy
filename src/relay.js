@@ -1,6 +1,8 @@
 import { ChunkRequestStore, RelaySnapshotStore } from "./chunk-store.js";
 import { createUpstreamRouter } from "./upstream-router.js";
+import { decodeAgyNativeRequest, isAgyNativeRequest, validateAgyNativeMetadata } from "./agy-native.js";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { errorMessage, logError, serializeError } from "./error-utils.js";
 
@@ -345,8 +347,8 @@ function conversationKeyOf(bodyBuffer) {
   return "";
 }
 
-async function sendGenericUpstream(fetchImpl, router, config, metadata, assembledBody, signal) {
-  const resolved = router.resolve(metadata, assembledBody);
+async function sendGenericUpstream(fetchImpl, router, config, metadata, assembledBody, signal, nativeRequest) {
+  const resolved = nativeRequest || router.resolve(metadata, assembledBody);
   relayLog(config, "relay_upstream_route", {
     requestId: metadata.requestId || "",
     path: metadata.path || "",
@@ -366,7 +368,8 @@ async function sendGenericUpstream(fetchImpl, router, config, metadata, assemble
     method: resolved.method,
     headers: resolved.headers,
     body: resolved.body,
-    signal
+    signal,
+    ...(nativeRequest ? { redirect: "error" } : {})
   });
 }
 
@@ -560,16 +563,22 @@ export function createRelayHandlers(config, dependencies) {
   const upstreamRouter = dependencies.upstreamRouter || createUpstreamRouter(config);
   const snapshotCipher = createSnapshotCipher(config);
   const store = new ChunkRequestStore(config.relayStorageDir, config.relayRequestTtlMs);
-  const snapshotStore = new RelaySnapshotStore(
-    config.relayStorageDir,
-    config.relaySnapshotTtlMs,
-    snapshotCipher,
-    {
+  function createSnapshotStore(dir) {
+    return new RelaySnapshotStore(dir, config.relaySnapshotTtlMs, snapshotCipher, {
       maxSnapshots: config.relayMaxSnapshots,
       maxBytes: config.relayMaxSnapshotBytes,
       keepPerConversation: config.relayKeepPerConversation
-    }
-  );
+    });
+  }
+  const snapshotStore = createSnapshotStore(config.relayStorageDir);
+  // AGY uses its own dictionaries. The Codex snapshot download endpoint never
+  // searches them, and the OAuth prelude is excluded from both stores.
+  const agySnapshots = config.relayAgyNativeEnabled
+    ? createSnapshotStore(join(config.relayStorageDir, "agy"))
+    : null;
+  function requestSnapshotStore(metadata) {
+    return isAgyNativeRequest(metadata) ? agySnapshots : snapshotStore;
+  }
   const { createAbortSignal } = dependencies;
 
   /**
@@ -690,6 +699,7 @@ export function createRelayHandlers(config, dependencies) {
       }
       metadata = decryptInitMetadata(config, body.enc).metadata;
       validateInitMetadata(metadata);
+      validateAgyNativeMetadata(metadata, config.relayAgyNativeEnabled);
     } catch (error) {
       sendJson(response, 400, { error: { message: errorMessage(error) } });
       return true;
@@ -699,7 +709,7 @@ export function createRelayHandlers(config, dependencies) {
     // has to recompress without a dictionary, and there is no reason to make it
     // pay for the upload twice.
     const baseSnapshotId = metadata.baseSnapshotId || "";
-    if (baseSnapshotId && !(await snapshotStore.hasSnapshot(baseSnapshotId))) {
+    if (baseSnapshotId && !(await requestSnapshotStore(metadata).hasSnapshot(baseSnapshotId))) {
       return sendBaseUnavailable(response, body.requestId, baseSnapshotId);
     }
 
@@ -779,6 +789,7 @@ export function createRelayHandlers(config, dependencies) {
       }
       parsed = decryptInitMetadata(config, assembled.metadata.enc);
       validateInitMetadata(parsed.metadata);
+      validateAgyNativeMetadata(parsed.metadata, config.relayAgyNativeEnabled);
       responseEncryption = {
         keyId: assembled.metadata.enc.keyId,
         key: getEncryptionKey(config, assembled.metadata.enc.keyId)
@@ -789,10 +800,11 @@ export function createRelayHandlers(config, dependencies) {
     }
 
     const baseSnapshotId = parsed.metadata.baseSnapshotId || "";
+    const requestSnapshots = requestSnapshotStore(parsed.metadata);
     let dictionary = null;
     if (baseSnapshotId) {
       try {
-        dictionary = (await snapshotStore.getSnapshot(baseSnapshotId)).body;
+        dictionary = (await requestSnapshots.getSnapshot(baseSnapshotId)).body;
       } catch {
         // Evicted between init and complete.
         return sendBaseUnavailable(response, body.requestId, baseSnapshotId);
@@ -800,12 +812,16 @@ export function createRelayHandlers(config, dependencies) {
     }
 
     let requestBody;
+    let nativeRequest;
     try {
       requestBody = decodeRelayCompressedBody(
         parsed.metadata,
         decodeRequestChunkFrames(parsed.key, assembled.body),
         dictionary
       );
+      if (isAgyNativeRequest(parsed.metadata)) {
+        nativeRequest = decodeAgyNativeRequest(requestBody);
+      }
     } catch (error) {
       const message = errorMessage(error);
       sendJson(response, message.includes("checksum") ? 409 : 400, { error: { message } });
@@ -837,23 +853,25 @@ export function createRelayHandlers(config, dependencies) {
         config,
         requestMetadata,
         requestBody,
-        abortSignal
+        abortSignal,
+        nativeRequest
       );
 
       // Only snapshot what actually reached upstream, so the two sides cannot
       // end up disagreeing about the base after a failed request.
       let snapshotMetadata = null;
       if (upstream.status >= 200 && upstream.status < 300) {
+        const snapshotBody = nativeRequest?.body ?? requestBody;
         const candidate = {
           snapshotId: `snap_${randomBytes(16).toString("hex")}`,
           createdAt: Date.now(),
-          conversationKey: conversationKeyOf(requestBody),
-          bodySha256: parsed.metadata.bodySha256,
-          bodySize: requestBody.length,
+          conversationKey: nativeRequest ? "" : conversationKeyOf(requestBody),
+          bodySha256: nativeRequest ? sha256Hex(snapshotBody) : parsed.metadata.bodySha256,
+          bodySize: snapshotBody.length,
           targetUrl: requestMetadata.targetUrl
         };
         try {
-          await snapshotStore.createSnapshot(candidate, requestBody);
+          await requestSnapshots.createSnapshot(candidate, snapshotBody);
           snapshotMetadata = candidate;
           relayLog(config, "relay_snapshot_created", {
             requestId: body.requestId,
