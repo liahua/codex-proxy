@@ -1,3 +1,5 @@
+import { brotliCompressSync, deflateSync, gzipSync, zstdCompressSync } from "node:zlib";
+
 const RELAY_TARGET = "https://agy.invalid/agy";
 const ORIGIN = "https://daily-cloudcode-pa.googleapis.com";
 const STREAM_PATH = "/v1internal:streamGenerateContent";
@@ -54,12 +56,33 @@ export function decodeAgyNativeRequest(payload) {
     throw new Error("native AGY requires the client's OAuth bearer");
   }
 
+  const plaintext = payload.subarray(bodyOffset);
   return {
     url: url.href,
     method: "POST",
     headers,
-    body: payload.subarray(bodyOffset),
+    // The client decodes the body so both sides share a plaintext dictionary.
+    // When AGY had compressed it, compress it again with the same encoding.
+    body: reencodeBody(headers, plaintext),
+    plaintext,
     routed: true,
     reason: "agy-native"
   };
+}
+
+// Compress again with the same encoding AGY used, so Google receives the
+// content-encoding it would have seen without the relay.
+const ENCODERS = {
+  gzip: gzipSync,
+  deflate: deflateSync,
+  br: brotliCompressSync,
+  zstd: zstdCompressSync
+};
+
+function reencodeBody(headers, plaintext) {
+  const encoding = (headers.get("content-encoding") || "").trim().toLowerCase();
+  if (!encoding || encoding === "identity") return plaintext;
+  const encode = ENCODERS[encoding];
+  if (!encode) throw new Error(`unsupported native AGY content-encoding: ${encoding}`);
+  return encode(plaintext);
 }

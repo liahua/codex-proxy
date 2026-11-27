@@ -1183,7 +1183,9 @@ class CodexChunkRelayAddon:
 
     async def relay_http_flow(self, flow: http.HTTPFlow) -> None:
         agy_native = self.is_agy_native_request(flow)
-        body = (flow.request.raw_content or b"") if agy_native else self.decoded_request_body(flow)
+        # AGY too: delta compression needs plaintext on both sides. The original
+        # content-encoding stays in the prelude so the relay re-encodes (gzip).
+        body = self.decoded_request_body(flow)
         request_id = uuid.uuid4().hex
         target_key = self.target_key(flow)
         conversation_key = (

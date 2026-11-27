@@ -862,7 +862,7 @@ export function createRelayHandlers(config, dependencies) {
       // end up disagreeing about the base after a failed request.
       let snapshotMetadata = null;
       if (upstream.status >= 200 && upstream.status < 300) {
-        const snapshotBody = nativeRequest?.body ?? requestBody;
+        const snapshotBody = nativeRequest?.plaintext ?? requestBody;
         const conversationKey = nativeRequest
           ? createHmac("sha256", parsed.key)
               .update("agy-snapshot\0")

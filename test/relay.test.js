@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, utimes } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { zstdCompressSync } from "node:zlib";
+import { brotliDecompressSync, gunzipSync, inflateSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { createRelayHandlers } from "../src/relay.js";
 
 const TEST_KEY = Buffer.from("0123456789abcdef0123456789abcdef", "utf8");
@@ -285,11 +285,12 @@ async function withRelay(overrides, run, upstreamFactory) {
 
 const agyRoute = { path: "/agy", targetUrl: "https://agy.invalid/agy", chunkSize: 768 };
 
-function agyPayload(body, path = "/v1internal:streamGenerateContent?alt=sse", bearer = "native-test-oauth") {
+function agyPayload(body, path = "/v1internal:streamGenerateContent?alt=sse", bearer = "native-test-oauth", extraHeaders = {}) {
   const prelude = Buffer.from(JSON.stringify([path, {
     authorization: `Bearer ${bearer}`,
     "content-type": "application/json",
-    "x-untrusted": "discard"
+    "x-untrusted": "discard",
+    ...extraHeaders
   }]));
   const length = Buffer.alloc(4);
   length.writeUInt32BE(prelude.length);
@@ -335,6 +336,50 @@ test("native AGY preserves its body-only dictionary through request cleanup", as
       assert.equal(rejected.response.status, 400);
       assert.equal(captured.length, 2);
     });
+});
+
+test("native AGY keeps a plaintext dictionary and re-encodes with the original content-encoding", async () => {
+  const decoders = {
+    gzip: gunzipSync,
+    deflate: inflateSync,
+    br: brotliDecompressSync,
+    zstd: zstdDecompressSync
+  };
+  for (const [encoding, decode] of Object.entries(decoders)) {
+    await withRelay({ relayAgyNativeEnabled: true }, async ({ client, captured, storageDir }) => {
+      const first = Buffer.from(JSON.stringify({ model: "gemini-4-neon-high", input: randomBytes(4096).toString("hex") }));
+      const second = Buffer.concat([first.subarray(0, -1), Buffer.from(',"next":true}')]);
+      const headers = { "content-encoding": encoding };
+
+      const cold = await client.send("agy-enc-cold", agyPayload(first, undefined, undefined, headers), agyRoute);
+      const snapshotId = cold.response.headers.get("x-relay-snapshot-id");
+      assert.equal(cold.response.headers.get("x-relay-snapshot-body-sha256"), sha256Hex(first));
+
+      const delta = await client.send("agy-enc-delta", agyPayload(second, undefined, undefined, headers), {
+        ...agyRoute,
+        base: { snapshotId, dictionary: first }
+      });
+      assert.equal(delta.response.status, 200);
+      assert.equal(delta.chunks.length, 1);
+      assert.equal(delta.response.headers.get("x-relay-snapshot-body-sha256"), sha256Hex(second));
+      assert.equal((await readdir(join(storageDir, "agy", "snapshots"))).length, 2);
+
+      assert.equal(captured.length, 2);
+      for (const [index, plain] of [first, second].entries()) {
+        assert.equal(captured[index].headers["content-encoding"], encoding);
+        assert.deepEqual(decode(captured[index].body), plain);
+      }
+    });
+  }
+});
+
+test("native AGY rejects a content-encoding it cannot reproduce", async () => {
+  await withRelay({ relayAgyNativeEnabled: true }, async ({ client, captured }) => {
+    const body = Buffer.from(JSON.stringify({ model: "gemini-4-neon-high" }));
+    const result = await client.send("agy-enc-unknown", agyPayload(body, undefined, undefined, { "content-encoding": "compress" }), agyRoute);
+    assert.equal(result.response.status, 400);
+    assert.equal(captured.length, 0);
+  });
 });
 
 test("native AGY applies retention separately to each credential", async () => {
