@@ -188,18 +188,51 @@ ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authenticatio
 
 ## Antigravity CLI（AGY）
 
-AGY 可以使用自己的 Google 登录，把发往 `daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent`
-的推理请求接入同一套 v5 分片。relay 重组后直接请求 Google。登录、模型列表和额度查询仍走客户端的常规网络路径。
+分片发生在**运行 AGY 的远端客户端**上。远端 AGY 和 Codex 可以共用那台机器上的 `codex-mitm`，
+服务端收到分片后重组请求。Codex 继续转给 CPA，AGY 使用现有 Google 登录直接转给 Google。
+服务端主机上的 AGY 如果平时直连 Google，继续按原方式启动即可。
 
-1. 先更新 relay。在 `deploy/.env` 设置 `RELAY_AGY_NATIVE_ENABLED=true` 和
-   `RELAY_UPSTREAM_SSL_VERIFY=true`，然后在 `deploy/` 执行 `docker compose up -d --build codex-relay`。
-2. 更新客户端。在 `client/codex-relay.env` 设置 `CHUNK_RELAY_AGY_NATIVE_ENABLED=true` 和
-   `CHUNK_RELAY_SSL_VERIFY=true`，然后在 `client/` 执行 `docker compose up -d --build codex-mitm`。
-   如果出口要求每个 HTTP 请求体小于 1 KB，可设 `CHUNK_RELAY_CHUNK_SIZE_BYTES=768`。
-3. 把本地 MITM CA 加入 AGY 运行环境的 CA 信任链，并以
-   `HTTPS_PROXY=http://127.0.0.1:15334` 启动 AGY。设置
-   `NO_PROXY=localhost,127.0.0.1,::1` 以保留本地登录回调。选用已有订阅允许的模型，例如
-   `agy -p 'Reply with NEON_OK' --model gemini-4-neon-high`。
+### 服务端更新 relay
+
+在接收分片的服务器上更新仓库，在 `deploy/.env` 设置 `RELAY_AGY_NATIVE_ENABLED=true` 和
+`RELAY_UPSTREAM_SSL_VERIFY=true`。从仓库根目录重建 relay 容器。
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d --build codex-relay
+```
+
+### 远端客户端更新 MITM
+
+在实际运行 AGY 的远端电脑或 WSL2 环境里进入仓库。已有 Codex 用户可以沿用
+`client/codex-relay.env` 里的 relay 地址、密钥和其他配置，并增加或确认下面三项设置。
+
+```dotenv
+CHUNK_RELAY_AGY_NATIVE_ENABLED=true
+CHUNK_RELAY_SSL_VERIFY=true
+CHUNK_RELAY_CHUNK_SIZE_BYTES=20480
+```
+
+公司网关上限为 100 KB 时，继续用现有每片 20 KiB 的设置。拉取代码并重建远端 MITM。
+
+```bash
+git pull --ff-only
+docker compose -f client/docker-compose.yml up -d --build codex-mitm
+```
+
+MITM 默认在这台客户端的 `127.0.0.1:15334` 监听。把
+`client/mitm-conf/mitmproxy-ca-cert.pem` 加入 AGY 运行环境的 CA 信任链。
+在 Linux 或 WSL2 可以从仓库根目录生成合并后的 CA 文件，并只给本次 AGY 进程设置代理。
+
+```bash
+cat /etc/ssl/certs/ca-certificates.crt client/mitm-conf/mitmproxy-ca-cert.pem > client/mitm-conf/agy-ca-bundle.pem
+HTTPS_PROXY=http://127.0.0.1:15334 \
+NO_PROXY="${NO_PROXY:+$NO_PROXY,}localhost,127.0.0.1,::1" \
+SSL_CERT_FILE="$PWD/client/mitm-conf/agy-ca-bundle.pem" \
+agy -p 'Reply exactly NEON_OK' --model gemini-4-neon-high
+```
+
+首次登录时，用同样的环境启动交互式 `agy`。只有原生模型推理请求走分片 relay。
+登录、模型列表和额度查询仍由客户端访问 Google。使用当前订阅里可选的模型进行验证。
 
 AGY 的 OAuth 授权头随加密分片传输。快照只保留请求体，和 Codex 快照分别存储。
 在同一个本地 MITM 进程里可使用增量压缩。重启本地 MITM 后，AGY 的首次请求从完整请求体开始。
