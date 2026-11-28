@@ -1182,17 +1182,17 @@ class CodexChunkRelayAddon:
             return retry_id, self.upload_request(retry_id, body, flow, None)
 
     async def relay_http_flow(self, flow: http.HTTPFlow) -> None:
-        agy_native = self.is_agy_native_request(flow)
-        # AGY too: delta compression needs plaintext on both sides. The original
-        # content-encoding stays in the prelude so the relay re-encodes (gzip).
-        body = self.decoded_request_body(flow)
-        request_id = uuid.uuid4().hex
-        target_key = self.target_key(flow)
-        conversation_key = (
-            target_key if agy_native else self.conversation_key(self.parse_json_body_object(body))
-        )
-
         try:
+            agy_native = self.is_agy_native_request(flow)
+            # AGY too: delta compression needs plaintext on both sides. The original
+            # content-encoding stays in the prelude so the relay re-encodes (gzip).
+            body = self.decoded_request_body(flow)
+            request_id = uuid.uuid4().hex
+            target_key = self.target_key(flow)
+            conversation_key = (
+                target_key if agy_native else self.conversation_key(self.parse_json_body_object(body))
+            )
+
             self.log_intercept_decision(flow)
             base = self.select_base_snapshot(flow, conversation_key)
 
@@ -1238,6 +1238,13 @@ class CodexChunkRelayAddon:
                 f"request_id={request_id} wire={stats['wire_bytes']}B chunks={stats['chunks']}",
             )
         except Exception as exc:
+            # Always fail closed first so a logging error can never let the
+            # original request fall through directly to upstream.
+            flow.response = http.Response.make(
+                502,
+                json.dumps({"error": {"message": f"chunk relay failed: {exc}"}}, ensure_ascii=False).encode("utf-8"),
+                {"content-type": "application/json; charset=utf-8"},
+            )
             ctx.log.error(f"chunk relay failed: {exc}")
             self._log("\n" + "\u274c" + "=" * 60)
             self._log("\u3010Chunk Relay Error\u3011")
@@ -1245,11 +1252,6 @@ class CodexChunkRelayAddon:
             self._log(f"error={exc}")
             self._log("=" * 62 + "\n")
             self._print_http_route_decision(flow, "error", "chunk_relay_failed")
-            flow.response = http.Response.make(
-                502,
-                json.dumps({"error": {"message": f"chunk relay failed: {exc}"}}, ensure_ascii=False).encode("utf-8"),
-                {"content-type": "application/json; charset=utf-8"},
-            )
 
 
     def log_http_request(self, flow: http.HTTPFlow) -> None:
@@ -1532,8 +1534,13 @@ class CodexChunkRelayAddon:
         self.maybe_decrypt_v2_response(flow)
         self.maybe_record_delta_snapshot(flow)  # no-op when responseheaders already did it
         pending = self.pending_snapshots.pop(flow.metadata.get("relay_request_id"), None)
-        if pending and pending["base_snapshot_id"] and flow.response.status_code == 409:
-            payload = self.parse_json_body_object(self.response_body_bytes(flow)) or {}
+        if pending and pending["base_snapshot_id"] and flow.response and flow.response.status_code == 409:
+            payload = (
+                self.parse_decoded_json_body_object(
+                    self.response_body_bytes(flow), dict(flow.response.headers)
+                )
+                or {}
+            )
             error = payload.get("error")
             if (
                 isinstance(error, dict)
