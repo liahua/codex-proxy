@@ -150,9 +150,15 @@ class CodexChunkRelayAddon:
         self.encryption_key = os.getenv("CHUNK_RELAY_ENCRYPTION_KEY", "")
         self.chunk_size_bytes = env_int("CHUNK_RELAY_CHUNK_SIZE_BYTES", 20 * 1024)
         self.timeout_seconds = env_int("CHUNK_RELAY_TIMEOUT_SECONDS", 600)
+        self.wait_timeout_seconds = max(1, env_int("CHUNK_RELAY_WAIT_TIMEOUT_SECONDS", 25))
+        self.max_wait_seconds = max(
+            self.wait_timeout_seconds,
+            env_int("CHUNK_RELAY_MAX_WAIT_SECONDS", self.timeout_seconds),
+        )
         self.upload_retries = env_int("CHUNK_RELAY_UPLOAD_RETRIES", 3)
         self.retry_backoff_ms = env_int("CHUNK_RELAY_RETRY_BACKOFF_MS", 400)
         self.max_snapshots = env_int("CHUNK_RELAY_MAX_SNAPSHOTS", 32)
+        self.agy_max_snapshots_per_account = max(1, env_int("CHUNK_RELAY_AGY_MAX_SNAPSHOTS_PER_ACCOUNT", 8))
         self.snapshot_ttl_seconds = env_int("CHUNK_RELAY_SNAPSHOT_TTL_SECONDS", 86400)
         # After a restart the client has no base but the relay may still hold
         # one. Fetching it back turns a big cold upload into a big download plus
@@ -744,14 +750,44 @@ class CodexChunkRelayAddon:
 
     def remember_snapshot(self, snapshot: dict) -> None:
         """
-        Latest snapshot per conversation, bounded by age, count and bytes.
-        Only one per conversation is kept: the client always compresses against
-        the newest base it holds, so older ones are dead weight. The relay keeps
-        several because it has to serve a client that has not caught up yet.
+        Retains snapshots bounded by age, count and bytes.
+        Codex keeps the latest snapshot per conversation_key (since each session
+        has its own prompt_cache_key). Native AGY shares one account-scoped key
+        across concurrent sessions and interleaved small helper calls, so it
+        keeps multiple slots per account and replaces a lineage predecessor only
+        when the new body is not drastically smaller.
         """
         key = snapshot.get("conversation_key") or snapshot["snapshot_id"]
-        self.snapshots = [s for s in self.snapshots if (s.get("conversation_key") or s["snapshot_id"]) != key]
-        self.snapshots.append(snapshot)
+        if snapshot.get("multi_slot"):
+            parent_id = snapshot.get("base_snapshot_id") or ""
+            new_size = len(snapshot.get("body") or b"")
+            new_sha = snapshot.get("body_sha256") or ""
+            kept_existing = []
+            for item in self.snapshots:
+                if item.get("snapshot_id") == snapshot["snapshot_id"]:
+                    continue
+                if item.get("conversation_key") == key:
+                    if new_sha and item.get("body_sha256") == new_sha:
+                        continue
+                    if (
+                        parent_id
+                        and item.get("snapshot_id") == parent_id
+                        and new_size >= len(item.get("body") or b"") * 0.5
+                    ):
+                        continue
+                kept_existing.append(item)
+            kept_existing.append(snapshot)
+            same_key = [s for s in kept_existing if s.get("conversation_key") == key]
+            if len(same_key) > self.agy_max_snapshots_per_account:
+                drop_ids = {
+                    s["snapshot_id"]
+                    for s in same_key[: len(same_key) - self.agy_max_snapshots_per_account]
+                }
+                kept_existing = [s for s in kept_existing if s["snapshot_id"] not in drop_ids]
+            self.snapshots = kept_existing
+        else:
+            self.snapshots = [s for s in self.snapshots if (s.get("conversation_key") or s["snapshot_id"]) != key]
+            self.snapshots.append(snapshot)
 
         if self.snapshot_ttl_seconds > 0:
             cutoff = time.time() - self.snapshot_ttl_seconds
@@ -770,7 +806,35 @@ class CodexChunkRelayAddon:
                 kept.append(item)
             self.snapshots = list(reversed(kept))
 
-    def select_base_snapshot(self, flow: http.HTTPFlow, conversation_key: str) -> dict | None:
+    def _snapshot_match_score(self, body: bytes, snapshot: dict) -> tuple[int, int, float]:
+        """
+        Fast content-overlap estimate between a request body and a candidate
+        snapshot, so interleaved small requests and concurrent AGY sessions
+        each pick their own predecessor instead of the most recent unrelated one.
+        """
+        candidate_body = snapshot.get("body") or b""
+        body_len = len(body)
+        cand_len = len(candidate_body)
+        matched_estimate = 0
+        if body_len >= 128 and cand_len >= 64:
+            slice_len = 64
+            sample_count = min(16, max(1, body_len // slice_len))
+            max_start = body_len - slice_len
+            hits = 0
+            for idx in range(sample_count):
+                pos = 0 if sample_count == 1 else (idx * max_start) // (sample_count - 1)
+                if body[pos : pos + slice_len] in candidate_body:
+                    hits += 1
+            matched_estimate = (hits * body_len) // sample_count
+        return (
+            matched_estimate,
+            -abs(cand_len - body_len),
+            float(snapshot.get("created_at_epoch", 0)),
+        )
+
+    def select_base_snapshot(
+        self, flow: http.HTTPFlow, conversation_key: str, body: bytes | None = None
+    ) -> dict | None:
         """
         The conversation's own last request is the best dictionary. Falling back
         to any recent snapshot still pays off hugely on a session's opening
@@ -784,13 +848,34 @@ class CodexChunkRelayAddon:
         if conversation_key:
             own = [s for s in candidates if s.get("conversation_key") == conversation_key]
             if own:
-                return own[-1]
+                if len(own) == 1 or not body:
+                    return own[-1]
+                return max(own, key=lambda item: self._snapshot_match_score(body, item))
         return candidates[-1]
 
     def drop_snapshot(self, snapshot_id: str) -> None:
         self.snapshots = [s for s in self.snapshots if s["snapshot_id"] != snapshot_id]
 
     # ---- compression ----------------------------------------------------------
+
+    def _dictionary_compressor(self, body_len: int, base_len: int, dictionary):
+        """
+        Zstd's default level-3 window (2 MiB) and hash table (128K slots) fail
+        to match across >2 MiB conversation histories, causing delta compression
+        to silently fall back to plain zstd. Scale window_log and hash_log up
+        when base + body exceeds 1 MiB so multi-megabyte turns stay tiny.
+        """
+        span = base_len + body_len
+        if span <= 1024 * 1024:
+            return zstandard.ZstdCompressor(level=self.zstd_level, dict_data=dictionary)
+        window_log = min(26, max(22, (span - 1).bit_length()))
+        hash_log = min(22, max(20, window_log - 3))
+        params = zstandard.ZstdCompressionParameters.from_level(
+            self.zstd_level,
+            window_log=window_log,
+            hash_log=hash_log,
+        )
+        return zstandard.ZstdCompressor(compression_params=params, dict_data=dictionary)
 
     def compress_body(self, body: bytes, base: dict | None) -> tuple[bytes, str]:
         """
@@ -811,7 +896,8 @@ class CodexChunkRelayAddon:
             dictionary = zstandard.ZstdCompressionDict(
                 base["body"], dict_type=zstandard.DICT_TYPE_RAWCONTENT
             )
-            delta = zstandard.ZstdCompressor(level=self.zstd_level, dict_data=dictionary).compress(body)
+            compressor = self._dictionary_compressor(len(body), len(base["body"]), dictionary)
+            delta = compressor.compress(body)
         except Exception as exc:
             ctx.log.warn(f"chunk relay dictionary compression failed, sending plain: {exc}")
             return plain, ""
@@ -860,20 +946,34 @@ class CodexChunkRelayAddon:
         if isinstance(exc, httpx.ProxyError):
             return True
         if isinstance(exc, httpx.HTTPStatusError):
-            # A stale base is deterministic: retrying just burns round trips
-            # before the caller rebases and resends without a dictionary.
+            # A stale base or already-consumed async job is deterministic:
+            # retrying just burns round trips.
             if self.is_base_unavailable(exc):
                 return False
+            if exc.response.status_code == 409:
+                try:
+                    code = ((exc.response.json() or {}).get("error") or {}).get("code", "")
+                except Exception:
+                    code = ""
+                if code in {"request_consumed", "request_not_ready"}:
+                    return False
             return exc.response.status_code in {408, 409, 425, 429, 500, 502, 503, 504}
         return False
 
-    def request_once(self, method: str, url: str, headers=None, content: bytes | None = None) -> dict:
+    def request_once(
+        self,
+        method: str,
+        url: str,
+        headers=None,
+        content: bytes | None = None,
+        timeout: float | None = None,
+    ) -> dict:
         response = self.http_client.request(
             method,
             url,
             headers=headers or {},
             content=content,
-            timeout=self.timeout_seconds,
+            timeout=self.timeout_seconds if timeout is None else timeout,
         )
         try:
             response.read()
@@ -886,14 +986,28 @@ class CodexChunkRelayAddon:
         finally:
             response.close()
 
-    def request_with_retry(self, method: str, url: str, headers=None, content: bytes | None = None, operation: str = ""):
+    def request_with_retry(
+        self,
+        method: str,
+        url: str,
+        headers=None,
+        content: bytes | None = None,
+        operation: str = "",
+        timeout: float | None = None,
+    ):
         last_error = None
         last_error_message = ""
         overall_started = time.perf_counter()
         for attempt in range(self.upload_retries + 1):
             attempt_started = time.perf_counter()
             try:
-                result = self.request_once(method, url, headers=headers, content=content)
+                result = self.request_once(
+                    method,
+                    url,
+                    headers=headers,
+                    content=content,
+                    timeout=timeout,
+                )
                 attempt_elapsed_ms = (time.perf_counter() - attempt_started) * 1000.0
                 total_elapsed_ms = (time.perf_counter() - overall_started) * 1000.0
                 ctx.log.info(
@@ -934,6 +1048,22 @@ class CodexChunkRelayAddon:
 
     def chunk_url(self, request_id: str, index: int) -> str:
         return urljoin(f"{self.relay_base_url}/", f"relay/v5/request/chunks/{request_id}/{index}")
+
+    def start_url(self) -> str:
+        return urljoin(f"{self.relay_base_url}/", "relay/v5/request/start")
+
+    def wait_url(self, request_id: str) -> str:
+        timeout_ms = self.wait_timeout_seconds * 1000
+        return urljoin(
+            f"{self.relay_base_url}/",
+            f"relay/v5/request/wait/{request_id}?timeoutMs={timeout_ms}",
+        )
+
+    def stream_url(self, request_id: str) -> str:
+        return urljoin(f"{self.relay_base_url}/", f"relay/v5/request/stream/{request_id}")
+
+    def cancel_url(self, request_id: str) -> str:
+        return urljoin(f"{self.relay_base_url}/", f"relay/v5/request/{request_id}")
 
     def complete_url(self) -> str:
         return urljoin(f"{self.relay_base_url}/", "relay/v5/request/complete")
@@ -1041,21 +1171,59 @@ class CodexChunkRelayAddon:
             seen += 1
         return ""
 
+    def start_request(self, request_id: str) -> dict:
+        result = self.request_with_retry(
+            "POST",
+            self.start_url(),
+            headers=self.relay_headers(),
+            content=json.dumps({"requestId": request_id}, ensure_ascii=False).encode("utf-8"),
+            operation=f"start request_id={request_id}",
+        )
+        return json.loads((result["body"] or b"{}").decode("utf-8"))
+
+    def wait_once(self, request_id: str) -> dict:
+        headers = {"cache-control": "no-store"}
+        if self.shared_secret:
+            headers["x-relay-secret"] = self.shared_secret
+        wait_http_timeout = max(45, self.wait_timeout_seconds + 20)
+        result = self.request_with_retry(
+            "GET",
+            self.wait_url(request_id),
+            headers=headers,
+            operation=f"wait request_id={request_id}",
+            timeout=wait_http_timeout,
+        )
+        return json.loads((result["body"] or b"{}").decode("utf-8"))
+
+    def cancel_request(self, request_id: str) -> None:
+        headers = {"cache-control": "no-store"}
+        if self.shared_secret:
+            headers["x-relay-secret"] = self.shared_secret
+        try:
+            self.request_once(
+                "DELETE",
+                self.cancel_url(request_id),
+                headers=headers,
+                timeout=5,
+            )
+        except Exception:
+            pass
+
     def rewrite_flow(self, flow: http.HTTPFlow, request_id: str) -> None:
-        url = self.complete_url()
+        url = self.stream_url(request_id)
         scheme, host, port, path, query = require_url("CHUNK_RELAY_BASE_URL", url, {"http", "https"})
         flow.request.scheme = scheme
         flow.request.host = host
         flow.request.port = port
         flow.request.path = f"{path}?{query}" if query else path
-        flow.request.method = "POST"
+        flow.request.method = "GET"
         flow.request.headers.clear()
         flow.request.headers["host"] = format_host_header(host, port, scheme)
-        flow.request.headers["content-type"] = "application/json"
         flow.request.headers["accept"] = "text/event-stream"
+        flow.request.headers["cache-control"] = "no-store"
         if self.shared_secret:
             flow.request.headers["x-relay-secret"] = self.shared_secret
-        flow.request.text = json.dumps({"requestId": request_id}, ensure_ascii=False)
+        flow.request.content = b""
         self.append_log(
             {
                 "ts": self.now_iso(),
@@ -1165,9 +1333,11 @@ class CodexChunkRelayAddon:
         }
 
     def upload_with_rebase(self, request_id: str, body: bytes, flow: http.HTTPFlow, base: dict | None):
-        """Blocking upload, run off the event loop. Returns (request_id, stats)."""
+        """Blocking upload + async start, run off the event loop. Returns (request_id, stats)."""
         try:
-            return request_id, self.upload_request(request_id, body, flow, base)
+            stats = self.upload_request(request_id, body, flow, base)
+            self.start_request(request_id)
+            return request_id, stats
         except Exception as exc:
             stale = self.is_base_unavailable(exc)
             if not stale:
@@ -1179,9 +1349,12 @@ class CodexChunkRelayAddon:
             if base is not None:
                 self.drop_snapshot(base["snapshot_id"])
             retry_id = uuid.uuid4().hex
-            return retry_id, self.upload_request(retry_id, body, flow, None)
+            stats = self.upload_request(retry_id, body, flow, None)
+            self.start_request(retry_id)
+            return retry_id, stats
 
     async def relay_http_flow(self, flow: http.HTTPFlow) -> None:
+        started_request_id = ""
         try:
             agy_native = self.is_agy_native_request(flow)
             # AGY too: delta compression needs plaintext on both sides. The original
@@ -1194,7 +1367,7 @@ class CodexChunkRelayAddon:
             )
 
             self.log_intercept_decision(flow)
-            base = self.select_base_snapshot(flow, conversation_key)
+            base = self.select_base_snapshot(flow, conversation_key, body=body)
 
             # No local base but the relay may still hold one (our mitmproxy
             # restarted, the Codex session did not). Fetch it back so a restart
@@ -1213,6 +1386,37 @@ class CodexChunkRelayAddon:
             request_id, stats = await asyncio.to_thread(
                 self.upload_with_rebase, request_id, body, flow, base
             )
+            started_request_id = request_id
+
+            # Poll /wait in short-lived requests (well below Cloudflare's 100s
+            # TTFB ceiling) until the relay has upstream response headers ready.
+            wait_deadline = time.monotonic() + self.max_wait_seconds
+            wait_polls = 0
+            ttfb_ms = None
+            while True:
+                if not flow.live:
+                    await asyncio.to_thread(self.cancel_request, request_id)
+                    return
+                wait_polls += 1
+                wait_result = await asyncio.to_thread(self.wait_once, request_id)
+                state = wait_result.get("state")
+                if state == "ready":
+                    ttfb_ms = wait_result.get("ttfbMs")
+                    break
+                if state == "failed":
+                    err_msg = (
+                        (wait_result.get("error") or {}).get("message")
+                        or "upstream request failed"
+                    )
+                    raise RuntimeError(f"relay upstream failed: {err_msg}")
+                if state != "pending":
+                    raise RuntimeError(f"unexpected relay wait state: {state!r}")
+                if time.monotonic() >= wait_deadline:
+                    await asyncio.to_thread(self.cancel_request, request_id)
+                    raise RuntimeError(
+                        f"relay wait timed out after {self.max_wait_seconds}s "
+                        f"(request_id={request_id})"
+                    )
 
             target_url = flow.request.pretty_url
             self.rewrite_flow(flow, request_id)
@@ -1223,20 +1427,27 @@ class CodexChunkRelayAddon:
                 "conversation_key": conversation_key,
                 "body": body,
                 "base_snapshot_id": stats["base_snapshot_id"],
+                "multi_slot": agy_native,
             }
 
             ratio = stats["body_bytes"] / max(1, stats["wire_bytes"])
+            ttfb_part = f" ttfb={ttfb_ms}ms" if ttfb_ms is not None else ""
             ctx.log.info(
                 f"chunk relay sent request_id={request_id} "
                 f"body={stats['body_bytes']}B wire={stats['wire_bytes']}B "
                 f"({ratio:.0f}x) chunks={stats['chunks']} "
-                f"base={stats['base_snapshot_id'] or 'none'} conv={conversation_key[-8:] or '-'}"
+                f"base={stats['base_snapshot_id'] or 'none'} conv={conversation_key[-8:] or '-'} "
+                f"wait_polls={wait_polls}{ttfb_part}"
             )
             self._print_http_route_decision(
                 flow,
                 "relayed",
-                f"request_id={request_id} wire={stats['wire_bytes']}B chunks={stats['chunks']}",
+                f"request_id={request_id} wire={stats['wire_bytes']}B chunks={stats['chunks']} wait_polls={wait_polls}",
             )
+        except asyncio.CancelledError:
+            if started_request_id:
+                await asyncio.to_thread(self.cancel_request, started_request_id)
+            raise
         except Exception as exc:
             # Always fail closed first so a logging error can never let the
             # original request fall through directly to upstream.
@@ -1364,6 +1575,10 @@ class CodexChunkRelayAddon:
                     # Status and headers already went out as clear headers so we
                     # could start streaming; nothing left to apply here.
                     continue
+                if frame_type == "keepalive":
+                    # Verify the GCM tag so tampered frames still fail, then discard.
+                    self.decrypt_bytes(header["iv"], header["tag"], ciphertext)
+                    continue
                 if frame_type == "end":
                     terminal = json.loads(
                         self.decrypt_bytes(header["iv"], header["tag"], ciphertext).decode("utf-8")
@@ -1472,13 +1687,16 @@ class CodexChunkRelayAddon:
         plaintext_chunks = []
         for header, ciphertext in frames:
             plaintext = self.decrypt_bytes(header["iv"], header["tag"], ciphertext)
-            if header.get("type") == "meta":
+            frame_type = header.get("type")
+            if frame_type == "meta":
                 metadata = json.loads(plaintext.decode("utf-8"))
                 status_code = int(metadata.get("status", status_code))
                 restored_headers = dict(metadata.get("headers", {}))
                 continue
-            if header.get("type") != "data":
-                raise ValueError(f"unexpected response frame type: {header.get('type')}")
+            if frame_type in {"keepalive", "end"}:
+                continue
+            if frame_type != "data":
+                raise ValueError(f"unexpected response frame type: {frame_type}")
             plaintext_chunks.append(plaintext)
 
         flow.response.status_code = status_code
@@ -1515,6 +1733,8 @@ class CodexChunkRelayAddon:
                 "target_key": pending["target_key"],
                 "target_url": pending["target_url"],
                 "conversation_key": pending["conversation_key"],
+                "base_snapshot_id": pending.get("base_snapshot_id", ""),
+                "multi_slot": bool(pending.get("multi_slot")),
                 "body": pending["body"],
                 "created_at": self.now_iso(),
                 "created_at_epoch": time.time(),

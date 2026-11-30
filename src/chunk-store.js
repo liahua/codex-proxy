@@ -109,7 +109,7 @@ export class RelaySnapshotStore {
     baseDir,
     ttlMs,
     cipher = null,
-    { maxSnapshots = 500, maxBytes = 2 * 1024 * 1024 * 1024, keepPerConversation = 5 } = {}
+    { maxSnapshots = 500, maxBytes = 2 * 1024 * 1024 * 1024, keepPerConversation = 10 } = {}
   ) {
     this.baseDir = join(baseDir, "snapshots");
     this.ttlMs = ttlMs;

@@ -23,8 +23,8 @@ function relayLog(config, event, payload = {}) {
   console.log(`[relay-debug] ${JSON.stringify({ ts: new Date().toISOString(), event, ...payload })}`);
 }
 
-function sendJson(response, status, payload) {
-  response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+function sendJson(response, status, payload, extraHeaders = {}) {
+  response.writeHead(status, { "content-type": "application/json; charset=utf-8", ...extraHeaders });
   response.end(JSON.stringify(payload, null, 2));
 }
 
@@ -581,13 +581,197 @@ export function createRelayHandlers(config, dependencies) {
     return isAgyNativeRequest(metadata) ? agySnapshots : snapshotStore;
   }
   const { createAbortSignal } = dependencies;
+  const waitTimeoutDefaultMs = Math.max(100, config.relayWaitTimeoutMs ?? 25_000);
+  const jobIdleTimeoutMs = Math.max(100, config.relayJobIdleTimeoutMs ?? 90_000);
+  const streamKeepaliveDefaultMs = Math.max(0, config.relayStreamKeepaliveMs ?? 25_000);
+  const activeJobs = new Map();
+
+  async function cancelUpstreamBody(upstream) {
+    try {
+      await upstream?.body?.cancel?.();
+    } catch {
+      // Best-effort body cancellation during cleanup.
+    }
+  }
+
+  function clearJobIdleTimer(job) {
+    if (job.idleTimer) {
+      clearTimeout(job.idleTimer);
+      job.idleTimer = null;
+    }
+  }
+
+  function notifyJobWaiters(job) {
+    for (const wake of job.waiters) {
+      wake();
+    }
+    job.waiters.clear();
+  }
+
+  function abortJob(job, reason) {
+    if (job.state === "aborted" || job.state === "streaming") {
+      return;
+    }
+    clearJobIdleTimer(job);
+    const previousState = job.state;
+    job.state = "aborted";
+    activeJobs.delete(job.requestId);
+    if (!job.upstreamController.signal.aborted) {
+      job.upstreamController.abort();
+    }
+    if (job.upstream) {
+      void cancelUpstreamBody(job.upstream);
+      job.upstream = null;
+    }
+    notifyJobWaiters(job);
+    relayLog(config, "relay_job_aborted", {
+      requestId: job.requestId,
+      path: job.path,
+      previousState,
+      reason,
+      elapsedMs: Date.now() - job.startedAt
+    });
+  }
+
+  function scheduleJobIdleCleanup(job) {
+    clearJobIdleTimer(job);
+    if (job.activeWaiters > 0 || job.state === "streaming" || job.state === "aborted") {
+      return;
+    }
+    job.idleTimer = setTimeout(() => {
+      job.idleTimer = null;
+      if (job.activeWaiters > 0 || job.state === "streaming" || job.state === "aborted") {
+        return;
+      }
+      abortJob(job, job.state === "ready" ? "unclaimed_timeout" : "idle_timeout");
+    }, jobIdleTimeoutMs);
+    job.idleTimer.unref?.();
+  }
+
+  async function maybeCreateSnapshot(requestSnapshots, upstream, { requestId, parsed, requestMetadata, requestBody, nativeRequest }) {
+    // Only snapshot what actually reached upstream, so the two sides cannot
+    // end up disagreeing about the base after a failed request.
+    if (upstream.status < 200 || upstream.status >= 300) {
+      return null;
+    }
+    const snapshotBody = nativeRequest?.plaintext ?? requestBody;
+    const conversationKey = nativeRequest
+      ? createHmac("sha256", parsed.key)
+          .update("agy-snapshot\0")
+          .update(nativeRequest.headers.get("authorization"))
+          .digest("hex")
+      : conversationKeyOf(requestBody);
+    const candidate = {
+      snapshotId: `snap_${randomBytes(16).toString("hex")}`,
+      createdAt: Date.now(),
+      conversationKey,
+      bodySha256: nativeRequest ? sha256Hex(snapshotBody) : parsed.metadata.bodySha256,
+      bodySize: snapshotBody.length,
+      targetUrl: requestMetadata.targetUrl
+    };
+    try {
+      await requestSnapshots.createSnapshot(candidate, snapshotBody);
+      relayLog(config, "relay_snapshot_created", {
+        requestId,
+        snapshotId: candidate.snapshotId,
+        conversationKey: candidate.conversationKey,
+        bytes: candidate.bodySize
+      });
+      return candidate;
+    } catch (error) {
+      relayLog(config, "relay_snapshot_skipped", {
+        requestId,
+        reason: errorMessage(error)
+      });
+      return null;
+    }
+  }
+
+  async function assembleUploadedRequest(response, requestId) {
+    let assembled;
+    let parsed;
+    let responseEncryption;
+    try {
+      assembled = await store.assemble(requestId);
+      if (assembled.metadata.version !== "v5") {
+        throw new Error("request is not a v5 upload");
+      }
+      parsed = decryptInitMetadata(config, assembled.metadata.enc);
+      validateInitMetadata(parsed.metadata);
+      validateAgyNativeMetadata(parsed.metadata, config.relayAgyNativeEnabled);
+      responseEncryption = {
+        keyId: assembled.metadata.enc.keyId,
+        key: getEncryptionKey(config, assembled.metadata.enc.keyId)
+      };
+    } catch (error) {
+      sendJson(response, 409, { error: { message: errorMessage(error) } }, { "cache-control": "no-store" });
+      return null;
+    }
+
+    const baseSnapshotId = parsed.metadata.baseSnapshotId || "";
+    const requestSnapshots = requestSnapshotStore(parsed.metadata);
+    let dictionary = null;
+    if (baseSnapshotId) {
+      try {
+        dictionary = (await requestSnapshots.getSnapshot(baseSnapshotId)).body;
+      } catch {
+        // Evicted between init and start/complete.
+        sendBaseUnavailable(response, requestId, baseSnapshotId);
+        return null;
+      }
+    }
+
+    let requestBody;
+    let nativeRequest;
+    try {
+      requestBody = decodeRelayCompressedBody(
+        parsed.metadata,
+        decodeRequestChunkFrames(parsed.key, assembled.body),
+        dictionary
+      );
+      if (isAgyNativeRequest(parsed.metadata)) {
+        nativeRequest = decodeAgyNativeRequest(requestBody);
+      }
+    } catch (error) {
+      const message = errorMessage(error);
+      sendJson(response, message.includes("checksum") ? 409 : 400, { error: { message } }, { "cache-control": "no-store" });
+      return null;
+    }
+
+    const requestMetadata = {
+      requestId,
+      method: parsed.metadata.method,
+      path: parsed.metadata.path,
+      targetUrl: parsed.metadata.targetUrl,
+      headers: normalizeStoredHeaders(parsed.metadata.headers)
+    };
+
+    relayLog(config, "relay_assembled", {
+      requestId,
+      path: requestMetadata.path,
+      chunkCount: assembled.metadata.chunkCount,
+      wireBytes: parsed.metadata.compressedBodySize,
+      bodyBytes: requestBody.length,
+      baseSnapshotId,
+      savedRatio: Number((requestBody.length / Math.max(1, parsed.metadata.compressedBodySize)).toFixed(1))
+    });
+
+    return {
+      parsed,
+      responseEncryption,
+      requestSnapshots,
+      requestBody,
+      nativeRequest,
+      requestMetadata
+    };
+  }
 
   /**
    * Writes the upstream response back as AES-256-GCM frames. Status, content
    * type and the snapshot id go out as clear headers so the client can start
    * streaming before the body arrives; the body itself is always ciphertext.
    */
-  async function streamEncryptedResponse(response, upstream, extraHeaders, encryption) {
+  async function streamEncryptedResponse(response, upstream, extraHeaders, encryption, { keepaliveMs = 0 } = {}) {
     const headers = { ...proxyResponseHeaders(upstream), ...extraHeaders };
 
     response.writeHead(200, {
@@ -608,19 +792,52 @@ export function createRelayHandlers(config, dependencies) {
 
     let seq = 1;
     let droppedAfter = 0;
-    const bodyHash = createHash("sha256");
-    if (upstream.body) {
-      for await (const chunk of upstream.body) {
-        const buffer = Buffer.from(chunk);
-        bodyHash.update(buffer);
-        // write() does not throw once the peer is gone, so a dropped frame is
-        // invisible unless we check the socket ourselves.
+    let keepaliveFrames = 0;
+    let keepaliveTimer = null;
+    const armKeepalive = () => {
+      if (keepaliveTimer) {
+        clearTimeout(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+      if (keepaliveMs <= 0 || response.destroyed || response.writableEnded) {
+        return;
+      }
+      keepaliveTimer = setTimeout(() => {
+        keepaliveTimer = null;
         if (response.destroyed || response.writableEnded) {
-          droppedAfter += 1;
-          continue;
+          return;
         }
-        response.write(encodeEncryptedFrame("data", encryption.keyId, encryption.key, buffer, { seq }));
-        seq += 1;
+        response.write(
+          encodeEncryptedFrame("keepalive", encryption.keyId, encryption.key, Buffer.alloc(0), { ts: Date.now() })
+        );
+        keepaliveFrames += 1;
+        armKeepalive();
+      }, keepaliveMs);
+      keepaliveTimer.unref?.();
+    };
+
+    const bodyHash = createHash("sha256");
+    try {
+      if (upstream.body) {
+        armKeepalive();
+        for await (const chunk of upstream.body) {
+          const buffer = Buffer.from(chunk);
+          bodyHash.update(buffer);
+          // write() does not throw once the peer is gone, so a dropped frame is
+          // invisible unless we check the socket ourselves.
+          if (response.destroyed || response.writableEnded) {
+            droppedAfter += 1;
+            continue;
+          }
+          response.write(encodeEncryptedFrame("data", encryption.keyId, encryption.key, buffer, { seq }));
+          seq += 1;
+          armKeepalive();
+        }
+      }
+    } finally {
+      if (keepaliveTimer) {
+        clearTimeout(keepaliveTimer);
+        keepaliveTimer = null;
       }
     }
 
@@ -643,19 +860,20 @@ export function createRelayHandlers(config, dependencies) {
       );
       response.end();
     }
-    return { frames: seq - 1, clientGone, droppedFrames: droppedAfter };
+    return { frames: seq - 1, keepaliveFrames, clientGone, droppedFrames: droppedAfter };
   }
 
-  function handleUpstreamFailure(response, error, { requestId, path, abortSignal }) {
+  function handleUpstreamFailure(response, error, { requestId, path, abortSignal, elapsedMs }) {
     const message = errorMessage(error);
     relayLog(config, "relay_complete_failed", {
       requestId,
       reason: message,
+      elapsedMs,
       error: serializeError(error),
       clientDisconnected: abortSignal.aborted
     });
     if (config.relayDebugLog) {
-      logError("[relay-upstream-error]", { requestId, path, clientDisconnected: abortSignal.aborted }, error);
+      logError("[relay-upstream-error]", { requestId, path, elapsedMs, clientDisconnected: abortSignal.aborted }, error);
     }
     if (abortSignal.aborted) {
       if (!response.destroyed) {
@@ -664,7 +882,7 @@ export function createRelayHandlers(config, dependencies) {
       return true;
     }
     if (!response.headersSent && !response.writableEnded) {
-      sendJson(response, 502, { error: { message } });
+      sendJson(response, 502, { error: { message } }, { "cache-control": "no-store" });
       return true;
     }
     throw error;
@@ -780,73 +998,13 @@ export function createRelayHandlers(config, dependencies) {
       return true;
     }
 
-    let assembled;
-    let parsed;
-    let responseEncryption;
-    try {
-      assembled = await store.assemble(body.requestId);
-      if (assembled.metadata.version !== "v5") {
-        throw new Error("request is not a v5 upload");
-      }
-      parsed = decryptInitMetadata(config, assembled.metadata.enc);
-      validateInitMetadata(parsed.metadata);
-      validateAgyNativeMetadata(parsed.metadata, config.relayAgyNativeEnabled);
-      responseEncryption = {
-        keyId: assembled.metadata.enc.keyId,
-        key: getEncryptionKey(config, assembled.metadata.enc.keyId)
-      };
-    } catch (error) {
-      sendJson(response, 409, { error: { message: errorMessage(error) } });
+    const decoded = await assembleUploadedRequest(response, body.requestId);
+    if (!decoded) {
       return true;
     }
 
-    const baseSnapshotId = parsed.metadata.baseSnapshotId || "";
-    const requestSnapshots = requestSnapshotStore(parsed.metadata);
-    let dictionary = null;
-    if (baseSnapshotId) {
-      try {
-        dictionary = (await requestSnapshots.getSnapshot(baseSnapshotId)).body;
-      } catch {
-        // Evicted between init and complete.
-        return sendBaseUnavailable(response, body.requestId, baseSnapshotId);
-      }
-    }
-
-    let requestBody;
-    let nativeRequest;
-    try {
-      requestBody = decodeRelayCompressedBody(
-        parsed.metadata,
-        decodeRequestChunkFrames(parsed.key, assembled.body),
-        dictionary
-      );
-      if (isAgyNativeRequest(parsed.metadata)) {
-        nativeRequest = decodeAgyNativeRequest(requestBody);
-      }
-    } catch (error) {
-      const message = errorMessage(error);
-      sendJson(response, message.includes("checksum") ? 409 : 400, { error: { message } });
-      return true;
-    }
-
-    const requestMetadata = {
-      requestId: body.requestId,
-      method: parsed.metadata.method,
-      path: parsed.metadata.path,
-      targetUrl: parsed.metadata.targetUrl,
-      headers: normalizeStoredHeaders(parsed.metadata.headers)
-    };
-
-    relayLog(config, "relay_assembled", {
-      requestId: body.requestId,
-      path: requestMetadata.path,
-      chunkCount: assembled.metadata.chunkCount,
-      wireBytes: parsed.metadata.compressedBodySize,
-      bodyBytes: requestBody.length,
-      baseSnapshotId,
-      savedRatio: Number((requestBody.length / Math.max(1, parsed.metadata.compressedBodySize)).toFixed(1))
-    });
-
+    const { parsed, responseEncryption, requestSnapshots, requestBody, nativeRequest, requestMetadata } = decoded;
+    const startedAt = Date.now();
     try {
       const upstream = await sendGenericUpstream(
         fetch,
@@ -857,42 +1015,15 @@ export function createRelayHandlers(config, dependencies) {
         abortSignal,
         nativeRequest
       );
+      const ttfbMs = Date.now() - startedAt;
 
-      // Only snapshot what actually reached upstream, so the two sides cannot
-      // end up disagreeing about the base after a failed request.
-      let snapshotMetadata = null;
-      if (upstream.status >= 200 && upstream.status < 300) {
-        const snapshotBody = nativeRequest?.plaintext ?? requestBody;
-        const conversationKey = nativeRequest
-          ? createHmac("sha256", parsed.key)
-              .update("agy-snapshot\0")
-              .update(nativeRequest.headers.get("authorization"))
-              .digest("hex")
-          : conversationKeyOf(requestBody);
-        const candidate = {
-          snapshotId: `snap_${randomBytes(16).toString("hex")}`,
-          createdAt: Date.now(),
-          conversationKey,
-          bodySha256: nativeRequest ? sha256Hex(snapshotBody) : parsed.metadata.bodySha256,
-          bodySize: snapshotBody.length,
-          targetUrl: requestMetadata.targetUrl
-        };
-        try {
-          await requestSnapshots.createSnapshot(candidate, snapshotBody);
-          snapshotMetadata = candidate;
-          relayLog(config, "relay_snapshot_created", {
-            requestId: body.requestId,
-            snapshotId: candidate.snapshotId,
-            conversationKey: candidate.conversationKey,
-            bytes: candidate.bodySize
-          });
-        } catch (error) {
-          relayLog(config, "relay_snapshot_skipped", {
-            requestId: body.requestId,
-            reason: errorMessage(error)
-          });
-        }
-      }
+      const snapshotMetadata = await maybeCreateSnapshot(requestSnapshots, upstream, {
+        requestId: body.requestId,
+        parsed,
+        requestMetadata,
+        requestBody,
+        nativeRequest
+      });
 
       const streamed = await streamEncryptedResponse(
         response,
@@ -909,6 +1040,8 @@ export function createRelayHandlers(config, dependencies) {
       relayLog(config, "relay_complete_finished", {
         requestId: body.requestId,
         status: upstream.status,
+        ttfbMs,
+        totalMs: Date.now() - startedAt,
         frames: streamed.frames,
         clientGone: streamed.clientGone,
         droppedFrames: streamed.droppedFrames
@@ -918,9 +1051,380 @@ export function createRelayHandlers(config, dependencies) {
       return handleUpstreamFailure(response, error, {
         requestId: body.requestId,
         path: requestMetadata.path,
-        abortSignal
+        abortSignal,
+        elapsedMs: Date.now() - startedAt
       });
     }
+  }
+
+  async function handleStart(request, response) {
+    if (!isRelayAuthorized(config, request)) {
+      sendJson(response, 401, { error: { message: "relay auth failed" } }, { "cache-control": "no-store" });
+      return true;
+    }
+
+    let body;
+    try {
+      body = await readJsonBody(request);
+    } catch (error) {
+      sendJson(response, 400, { error: { message: errorMessage(error) } }, { "cache-control": "no-store" });
+      return true;
+    }
+    if (typeof body.requestId !== "string" || !body.requestId) {
+      sendJson(response, 400, { error: { message: "invalid relay start payload" } }, { "cache-control": "no-store" });
+      return true;
+    }
+
+    const requestId = body.requestId;
+    const existing = activeJobs.get(requestId);
+    if (existing) {
+      existing.lastSeenAt = Date.now();
+      scheduleJobIdleCleanup(existing);
+      sendJson(
+        response,
+        202,
+        { ok: true, requestId, state: existing.state, version: "v5" },
+        { "cache-control": "no-store" }
+      );
+      return true;
+    }
+
+    const decoded = await assembleUploadedRequest(response, requestId);
+    if (!decoded) {
+      return true;
+    }
+
+    await store.remove(requestId);
+    const { parsed, responseEncryption, requestSnapshots, requestBody, nativeRequest, requestMetadata } = decoded;
+    const upstreamController = new AbortController();
+    const job = {
+      requestId,
+      path: requestMetadata.path,
+      state: "pending",
+      startedAt: Date.now(),
+      readyAt: null,
+      ttfbMs: null,
+      lastSeenAt: Date.now(),
+      activeWaiters: 0,
+      waiters: new Set(),
+      upstreamController,
+      upstream: null,
+      snapshotMetadata: null,
+      responseEncryption,
+      error: null,
+      idleTimer: null
+    };
+    activeJobs.set(requestId, job);
+    scheduleJobIdleCleanup(job);
+
+    relayLog(config, "relay_start_accepted", {
+      requestId,
+      path: requestMetadata.path
+    });
+
+    (async () => {
+      try {
+        const upstream = await sendGenericUpstream(
+          fetch,
+          upstreamRouter,
+          config,
+          requestMetadata,
+          requestBody,
+          upstreamController.signal,
+          nativeRequest
+        );
+        const ttfbMs = Date.now() - job.startedAt;
+        if (job.state === "aborted") {
+          await cancelUpstreamBody(upstream);
+          return;
+        }
+        const snapshotMetadata = await maybeCreateSnapshot(requestSnapshots, upstream, {
+          requestId,
+          parsed,
+          requestMetadata,
+          requestBody,
+          nativeRequest
+        });
+        if (job.state === "aborted") {
+          await cancelUpstreamBody(upstream);
+          return;
+        }
+        job.upstream = upstream;
+        job.snapshotMetadata = snapshotMetadata;
+        job.readyAt = Date.now();
+        job.ttfbMs = ttfbMs;
+        job.state = "ready";
+        relayLog(config, "relay_upstream_ready", {
+          requestId,
+          path: requestMetadata.path,
+          status: upstream.status,
+          ttfbMs,
+          snapshotId: snapshotMetadata?.snapshotId || ""
+        });
+        notifyJobWaiters(job);
+        scheduleJobIdleCleanup(job);
+      } catch (error) {
+        const elapsedMs = Date.now() - job.startedAt;
+        if (job.state === "aborted") {
+          return;
+        }
+        job.error = error;
+        job.ttfbMs = elapsedMs;
+        job.state = "failed";
+        relayLog(config, "relay_upstream_failed", {
+          requestId,
+          path: requestMetadata.path,
+          elapsedMs,
+          reason: errorMessage(error),
+          error: serializeError(error),
+          aborted: upstreamController.signal.aborted
+        });
+        if (config.relayDebugLog) {
+          logError("[relay-upstream-error]", { requestId, path: requestMetadata.path, elapsedMs }, error);
+        }
+        notifyJobWaiters(job);
+        scheduleJobIdleCleanup(job);
+      }
+    })();
+
+    sendJson(
+      response,
+      202,
+      { ok: true, requestId, state: "pending", version: "v5" },
+      { "cache-control": "no-store" }
+    );
+    return true;
+  }
+
+  async function handleWait(request, response, requestId, url) {
+    if (!isRelayAuthorized(config, request)) {
+      sendJson(response, 401, { error: { message: "relay auth failed" } }, { "cache-control": "no-store" });
+      return true;
+    }
+
+    const job = activeJobs.get(requestId);
+    if (!job) {
+      sendJson(
+        response,
+        404,
+        { error: { code: "request_not_found", message: "relay request not found" } },
+        { "cache-control": "no-store" }
+      );
+      return true;
+    }
+
+    const abortSignal = createAbortSignal(request, response);
+    const waitMs = clampNumber(url.searchParams.get("timeoutMs"), waitTimeoutDefaultMs, 50, waitTimeoutDefaultMs);
+    job.lastSeenAt = Date.now();
+    clearJobIdleTimer(job);
+    job.activeWaiters += 1;
+
+    try {
+      if (job.state === "pending" && !abortSignal.aborted) {
+        await new Promise((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            job.waiters.delete(done);
+            abortSignal.removeEventListener("abort", done);
+            resolve();
+          };
+          const timer = setTimeout(done, waitMs);
+          timer.unref?.();
+          job.waiters.add(done);
+          abortSignal.addEventListener("abort", done, { once: true });
+        });
+      }
+    } finally {
+      job.activeWaiters = Math.max(0, job.activeWaiters - 1);
+      job.lastSeenAt = Date.now();
+      scheduleJobIdleCleanup(job);
+    }
+
+    if (abortSignal.aborted || response.destroyed || response.writableEnded) {
+      return true;
+    }
+
+    if (job.state === "ready") {
+      sendJson(
+        response,
+        200,
+        {
+          ok: true,
+          requestId,
+          state: "ready",
+          status: job.upstream.status,
+          ttfbMs: job.ttfbMs,
+          version: "v5"
+        },
+        { "cache-control": "no-store" }
+      );
+      return true;
+    }
+
+    if (job.state === "pending") {
+      sendJson(
+        response,
+        202,
+        {
+          ok: true,
+          requestId,
+          state: "pending",
+          elapsedMs: Date.now() - job.startedAt,
+          version: "v5"
+        },
+        { "cache-control": "no-store" }
+      );
+      return true;
+    }
+
+    if (job.state === "failed") {
+      clearJobIdleTimer(job);
+      activeJobs.delete(requestId);
+      sendJson(
+        response,
+        200,
+        {
+          ok: false,
+          requestId,
+          state: "failed",
+          error: { message: errorMessage(job.error) },
+          elapsedMs: job.ttfbMs,
+          version: "v5"
+        },
+        { "cache-control": "no-store" }
+      );
+      return true;
+    }
+
+    sendJson(
+      response,
+      409,
+      { error: { code: "request_consumed", message: "relay request is no longer waitable" } },
+      { "cache-control": "no-store" }
+    );
+    return true;
+  }
+
+  async function handleStream(request, response, requestId) {
+    if (!isRelayAuthorized(config, request)) {
+      sendJson(response, 401, { error: { message: "relay auth failed" } }, { "cache-control": "no-store" });
+      return true;
+    }
+
+    const job = activeJobs.get(requestId);
+    if (!job) {
+      sendJson(
+        response,
+        404,
+        { error: { code: "request_not_found", message: "relay request not found" } },
+        { "cache-control": "no-store" }
+      );
+      return true;
+    }
+    if (job.state === "pending") {
+      sendJson(
+        response,
+        409,
+        { error: { code: "request_not_ready", message: "relay request is not ready" } },
+        { "cache-control": "no-store" }
+      );
+      return true;
+    }
+    if (job.state === "failed") {
+      clearJobIdleTimer(job);
+      activeJobs.delete(requestId);
+      sendJson(response, 502, { error: { message: errorMessage(job.error) } }, { "cache-control": "no-store" });
+      return true;
+    }
+    if (job.state !== "ready") {
+      sendJson(
+        response,
+        409,
+        { error: { code: "request_consumed", message: "relay request already claimed" } },
+        { "cache-control": "no-store" }
+      );
+      return true;
+    }
+
+    clearJobIdleTimer(job);
+    job.state = "streaming";
+    activeJobs.delete(requestId);
+    notifyJobWaiters(job);
+
+    const upstream = job.upstream;
+    const snapshotMetadata = job.snapshotMetadata;
+    job.upstream = null;
+
+    const abortSignal = createAbortSignal(request, response);
+    const onStreamAbort = () => {
+      if (!job.upstreamController.signal.aborted) {
+        job.upstreamController.abort();
+      }
+      void cancelUpstreamBody(upstream);
+    };
+    if (abortSignal.aborted) {
+      onStreamAbort();
+      if (!response.destroyed) {
+        response.destroy();
+      }
+      return true;
+    }
+    abortSignal.addEventListener("abort", onStreamAbort, { once: true });
+
+    const streamStartedAt = Date.now();
+    try {
+      const streamed = await streamEncryptedResponse(
+        response,
+        upstream,
+        snapshotMetadata
+          ? {
+              [SNAPSHOT_ID_HEADER]: snapshotMetadata.snapshotId,
+              [SNAPSHOT_BODY_SHA256_HEADER]: snapshotMetadata.bodySha256
+            }
+          : {},
+        job.responseEncryption,
+        { keepaliveMs: streamKeepaliveDefaultMs }
+      );
+      relayLog(config, "relay_stream_finished", {
+        requestId,
+        status: upstream.status,
+        ttfbMs: job.ttfbMs,
+        streamMs: Date.now() - streamStartedAt,
+        totalMs: Date.now() - job.startedAt,
+        frames: streamed.frames,
+        keepaliveFrames: streamed.keepaliveFrames,
+        clientGone: streamed.clientGone,
+        droppedFrames: streamed.droppedFrames
+      });
+      return true;
+    } catch (error) {
+      return handleUpstreamFailure(response, error, {
+        requestId,
+        path: job.path,
+        abortSignal,
+        elapsedMs: Date.now() - job.startedAt
+      });
+    } finally {
+      abortSignal.removeEventListener("abort", onStreamAbort);
+    }
+  }
+
+  async function handleCancel(request, response, requestId) {
+    if (!isRelayAuthorized(config, request)) {
+      sendJson(response, 401, { error: { message: "relay auth failed" } }, { "cache-control": "no-store" });
+      return true;
+    }
+    const job = activeJobs.get(requestId);
+    if (job) {
+      abortJob(job, "client_cancelled");
+    }
+    sendJson(response, 200, { ok: true, requestId, cancelled: Boolean(job) }, { "cache-control": "no-store" });
+    return true;
   }
 
   /**
@@ -994,6 +1498,12 @@ export function createRelayHandlers(config, dependencies) {
   return {
     snapshotStats: () => snapshotStore.stats(),
     agySnapshotStats: () => agySnapshots?.stats(),
+    activeJobCount: () => activeJobs.size,
+    close: () => {
+      for (const job of Array.from(activeJobs.values())) {
+        abortJob(job, "server_shutdown");
+      }
+    },
 
     async maybeHandle(request, response, url) {
       // One wire protocol. The payload is always the whole request body,
@@ -1009,6 +1519,29 @@ export function createRelayHandlers(config, dependencies) {
       const chunkMatch = /^\/relay\/v5\/request\/chunks\/([^/]+)\/(\d+)$/.exec(url.pathname);
       if (request.method === "PUT" && chunkMatch) {
         return handleChunk(request, response, chunkMatch[1], Number(chunkMatch[2]));
+      }
+
+      if (request.method === "POST" && url.pathname === "/relay/v5/request/start") {
+        relayLog(config, "relay_route_matched", { method: request.method, path: url.pathname });
+        return handleStart(request, response);
+      }
+
+      const waitMatch = /^\/relay\/v5\/request\/wait\/([^/]+)$/.exec(url.pathname);
+      if ((request.method === "GET" || request.method === "POST") && waitMatch) {
+        relayLog(config, "relay_route_matched", { method: request.method, path: url.pathname });
+        return handleWait(request, response, waitMatch[1], url);
+      }
+
+      const streamMatch = /^\/relay\/v5\/request\/stream\/([^/]+)$/.exec(url.pathname);
+      if ((request.method === "GET" || request.method === "POST") && streamMatch) {
+        relayLog(config, "relay_route_matched", { method: request.method, path: url.pathname });
+        return handleStream(request, response, streamMatch[1]);
+      }
+
+      const cancelMatch = /^\/relay\/v5\/request\/([^/]+)$/.exec(url.pathname);
+      if (request.method === "DELETE" && cancelMatch) {
+        relayLog(config, "relay_route_matched", { method: request.method, path: url.pathname });
+        return handleCancel(request, response, cancelMatch[1]);
       }
 
       if (request.method === "POST" && url.pathname === "/relay/v5/request/complete") {

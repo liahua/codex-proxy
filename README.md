@@ -78,9 +78,12 @@ curl https://codex.liahuas.top/healthz
 | `RELAY_AGY_NATIVE_ENABLED` | 允许原生 AGY 推理请求直接转发到 Google，默认关闭 |
 | `RELAY_UPSTREAM_SSL_VERIFY` | 校验服务端到上游的 TLS 证书。启用 AGY 时设为 `true` |
 | `RELAY_SNAPSHOT_KEY_ID` | 快照落盘加密用的 key id，默认取 `RELAY_ENCRYPTION_KEYS` 的第一个 |
-| `RELAY_KEEP_PER_CONVERSATION` | 每个会话保留几份快照，默认 `5`（少于 2 会让客户端必然 409） |
+| `RELAY_KEEP_PER_CONVERSATION` | 每个会话保留几份快照，默认 `10`（少于 2 会让客户端必然 409） |
 | `RELAY_MAX_SNAPSHOTS` | 快照总数上限，默认 `500` |
 | `RELAY_MAX_SNAPSHOT_BYTES` | 快照总字节上限，默认 `2GB`——比个数更重要，快照是完整请求体 |
+| `RELAY_WAIT_TIMEOUT_MS` | `/wait` 单次长轮询上限（毫秒），默认 `25000`（远低于 Cloudflare 100s 限制） |
+| `RELAY_JOB_IDLE_TIMEOUT_MS` | 异步上游任务无人认领/断联后的自动清理时间（毫秒），默认 `90000` |
+| `RELAY_STREAM_KEEPALIVE_MS` | `/stream` 静默保活加密帧间隔（毫秒），默认 `25000`（防流中途空闲超时） |
 
 `CPA_STRIP_TOOL_NAMES` 现在是防御性配置。Codex CLI 只在用 ChatGPT 订阅登录时才会带
 `image_gen` 命名空间工具；它和 CPA 注入的 hosted `image_generation` 同时出现，上游会整个请求报
@@ -182,8 +185,11 @@ ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authenticatio
 | `CHUNK_RELAY_CHUNK_SIZE_BYTES` | 单片大小 | `20480` |
 | `CHUNK_RELAY_MAX_SNAPSHOTS` | 本地保留多少个会话的快照 | `32` |
 | `CHUNK_RELAY_MAX_SNAPSHOT_BYTES` | 本地快照总字节上限 | `268435456` |
+| `CHUNK_RELAY_AGY_MAX_SNAPSHOTS_PER_ACCOUNT` | AGY 同账号保留多少份候选快照（避免小请求覆盖大上下文） | `8` |
 | `CHUNK_RELAY_SNAPSHOT_TTL_SECONDS` | 本地快照保留时长 | `86400` |
 | `CHUNK_RELAY_ZSTD_LEVEL` | zstd 压缩级别 | `3` |
+| `CHUNK_RELAY_WAIT_TIMEOUT_SECONDS` | 单次 `/wait` 长轮询超时（秒） | `25` |
+| `CHUNK_RELAY_MAX_WAIT_SECONDS` | 等待上游首包的总时长上限（秒） | `600` |
 | `CHUNK_RELAY_MATCH_HOSTS` | 拦截哪些 host，就是中继自己的域名 | `codex.liahuas.top` |
 | `CHUNK_RELAY_AGY_NATIVE_ENABLED` | 截获原生 AGY 模型推理请求并接入分片 | `false` |
 | `CHUNK_RELAY_SSL_VERIFY` | 校验客户端上传分片时看到的 relay TLS 证书 | `false` |
@@ -241,7 +247,7 @@ agy -p 'Reply exactly NEON_OK' --model gemini-4-neon-high
 登录、模型列表和额度查询仍由客户端访问 Google。使用当前订阅里可选的模型进行验证。
 
 AGY 的 OAuth 授权头随加密分片传输。快照只保留请求体，和 Codex 快照分别存储。
-客户端对同一 OAuth 凭证只保留一份 AGY 快照，服务端按同一凭证执行快照保留上限。
+客户端对同一 OAuth 凭证保留多份候选快照（默认 `8` 份）并按内容重合度自动选基，避免穿插的小请求覆盖大上下文 base；服务端按同一凭证执行快照保留上限（默认 `10` 份）。
 启用 AGY 后，`/healthz` 的 `agySnapshots` 显示快照数量、分组数量和落盘字节数。
 在同一个本地 MITM 进程里可使用增量压缩。重启本地 MITM 后，AGY 的首次请求从完整请求体开始。
 Docker 实验复用了已有登录，公司网络里的首次登录和实际网关连通性需要现场验证。
@@ -255,7 +261,10 @@ Docker 实验复用了已有登录，公司网络里的首次登录和实际网�
 ```
 init      加密信封（method/path/headers/各种 sha256/baseSnapshotId）
 chunks    AES-256-GCM 分片，每片带 iv/tag/sha256
-complete  服务端解密拼接 → zstd 解压 → 校验 sha256 → 转发 → 存快照 → 加密响应
+start     服务端解密拼接 → zstd 解压 → 校验 sha256 → 异步转发上游，立刻返回 202
+wait      短周期长轮询（默认 25s），避开 Cloudflare 100s 首包（524）超时，直到上游响应头就绪
+stream    客户端把原始流重写到这里，服务端立刻回写响应头并加密流式输出（静默期发 keepalive 帧）
+complete  兼容旧客户端的一步式同步端点
 ```
 
 ### 增量是压缩的副产品
@@ -289,7 +298,7 @@ JSON 序列化顺序达成一致，字典逐字节相同是构造出来的。
 init → 409 {code:"base_snapshot_unavailable"} → 客户端丢弃该 base，无字典重压，重发一次
 ```
 
-服务端每个会话保留 2 份快照，因为客户端在响应流完之前拿不到新的 snapshot id——
+服务端每个会话默认保留 10 份快照，因为客户端在响应流完之前拿不到新的 snapshot id——
 只留 1 份会让它紧接着发出的下一个请求必然 409。
 
 ### 客户端重启后取回 base
@@ -319,11 +328,11 @@ init → 409 {code:"base_snapshot_unavailable"} → 客户端丢弃该 base，�
 | | 服务端 | 客户端 |
 |---|---|---|
 | 过期时间 | `RELAY_SNAPSHOT_TTL_MS`，默认 24h | `CHUNK_RELAY_SNAPSHOT_TTL_SECONDS`，默认 24h |
-| 每会话保留 | `RELAY_KEEP_PER_CONVERSATION`，默认 5 | 1（只压最新的 base，旧的没用） |
+| 每会话保留 | `RELAY_KEEP_PER_CONVERSATION`，默认 10 | 1（只压最新的 base，旧的没用） |
 | 总量上限 | 500 份 / 2GB，超了从最旧的会话开始删 | 32 个会话 / 256MB |
 
-服务端保留 5 份而不是 1 份，是因为客户端在响应流完之前拿不到新的 snapshot id——
-只留 1 份会让它紧接着发出的下一个请求必然 409。5 份也能扛住并发和重试导致的乱序完成。
+服务端保留 10 份而不是 1 份，是因为客户端在响应流完之前拿不到新的 snapshot id——
+只留 1 份会让它紧接着发出的下一个请求必然 409。10 份也能扛住并发和重试导致的乱序完成。
 
 **清理是懒执行的**：只在写入新快照时触发。空闲的中继会把过期快照留到下一个请求为止，
 所以 TTL 是"最长保留"而不是"准时删除"。

@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, utimes } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { brotliDecompressSync, gunzipSync, inflateSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { brotliDecompressSync, constants as zlibConstants, gunzipSync, inflateSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { createRelayHandlers } from "../src/relay.js";
 
 const TEST_KEY = Buffer.from("0123456789abcdef0123456789abcdef", "utf8");
@@ -57,6 +57,7 @@ async function decodeRelayResponse(response) {
   let status = response.status;
   let headers = {};
   let terminal = null;
+  let keepaliveFrames = 0;
   const chunks = [];
   for (const frame of decodeFrames(raw)) {
     const plaintext = decryptAesGcm(frame.header.iv, frame.header.tag, frame.payload);
@@ -64,6 +65,10 @@ async function decodeRelayResponse(response) {
       const meta = JSON.parse(plaintext.toString("utf8"));
       status = meta.status;
       headers = meta.headers;
+      continue;
+    }
+    if (frame.header.type === "keepalive") {
+      keepaliveFrames += 1;
       continue;
     }
     if (frame.header.type === "end") {
@@ -81,6 +86,7 @@ async function decodeRelayResponse(response) {
     body: body.toString("utf8"),
     raw,
     terminal,
+    keepaliveFrames,
     dataFrames: chunks.length,
     bodySha256: createHash("sha256").update(body).digest("hex")
   };
@@ -100,10 +106,10 @@ function createRelayClient(baseUrl, { secret = SECRET, keyId = "default" } = {})
    * to forward a body it cannot verify.
    */
   async function send(requestId, bodyBuffer, options = {}) {
-    const { base = null, chunkSize = 1 << 20, headers = {}, path, targetUrl, beforeComplete } = options;
+    const { base = null, chunkSize = 1 << 20, headers = {}, path, targetUrl, beforeComplete, zstdParams } = options;
     const payload = base
-      ? zstdCompressSync(bodyBuffer, { dictionary: base.dictionary })
-      : zstdCompressSync(bodyBuffer);
+      ? zstdCompressSync(bodyBuffer, { dictionary: base.dictionary, ...(zstdParams ? { params: zstdParams } : {}) })
+      : zstdCompressSync(bodyBuffer, zstdParams ? { params: zstdParams } : undefined);
 
     const metadata = {
       version: "v5",
@@ -160,6 +166,49 @@ function createRelayClient(baseUrl, { secret = SECRET, keyId = "default" } = {})
     }
 
     await beforeComplete?.();
+    if (options.asyncFlow) {
+      const start = await fetch(`${baseUrl}/relay/v5/request/start`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ requestId })
+      });
+      const startBody = await start.json();
+      if (start.status !== 202) {
+        return { init, chunks, start, startBody, waits: [], response: null, decoded: null, wireBytes: payload.length };
+      }
+      const waits = [];
+      const waitTimeoutMs = options.waitTimeoutMs ?? 200;
+      while (true) {
+        const wait = await fetch(`${baseUrl}/relay/v5/request/wait/${requestId}?timeoutMs=${waitTimeoutMs}`, {
+          method: "GET",
+          headers: authHeaders
+        });
+        const waitBody = await wait.json();
+        waits.push({ status: wait.status, cacheControl: wait.headers.get("cache-control"), body: waitBody });
+        if (waitBody.state === "ready" || waitBody.state === "failed" || wait.status >= 400) {
+          break;
+        }
+      }
+      const lastWait = waits[waits.length - 1];
+      if (lastWait.body.state !== "ready") {
+        return { init, chunks, start, startBody, waits, response: null, decoded: null, wireBytes: payload.length };
+      }
+      const response = await fetch(`${baseUrl}/relay/v5/request/stream/${requestId}`, {
+        method: "GET",
+        headers: authHeaders
+      });
+      return {
+        init,
+        chunks,
+        start,
+        startBody,
+        waits,
+        response,
+        decoded: await decodeRelayResponse(response),
+        wireBytes: payload.length
+      };
+    }
+
     const response = await fetch(`${baseUrl}/relay/v5/request/complete`, {
       method: "POST",
       headers: { ...authHeaders, "content-type": "application/json" },
@@ -212,11 +261,14 @@ function createRelayServer(overrides = {}) {
       relayStorageDir: overrides.relayStorageDir,
       relayRequestTtlMs: overrides.relayRequestTtlMs ?? 60_000,
       relaySnapshotTtlMs: overrides.relaySnapshotTtlMs ?? 60_000,
+      relayWaitTimeoutMs: overrides.relayWaitTimeoutMs ?? 25_000,
+      relayJobIdleTimeoutMs: overrides.relayJobIdleTimeoutMs ?? 90_000,
+      relayStreamKeepaliveMs: overrides.relayStreamKeepaliveMs ?? 25_000,
       relaySharedSecret: overrides.relaySharedSecret ?? SECRET,
       relayEncryptionKeys: overrides.relayEncryptionKeys ?? { default: TEST_KEY_B64 },
       relayMaxSnapshots: overrides.relayMaxSnapshots ?? 500,
       relayMaxSnapshotBytes: overrides.relayMaxSnapshotBytes ?? 2 * 1024 * 1024 * 1024,
-      relayKeepPerConversation: overrides.relayKeepPerConversation ?? 5,
+      relayKeepPerConversation: overrides.relayKeepPerConversation ?? 10,
       relayDebugLog: false,
       relayUpstreamMode: overrides.relayUpstreamMode ?? "passthrough",
       relayAgyNativeEnabled: overrides.relayAgyNativeEnabled ?? false,
@@ -268,13 +320,14 @@ async function withRelay(overrides, run, upstreamFactory) {
       body: init.body ? Buffer.from(init.body) : Buffer.alloc(0)
     });
     return upstreamFactory
-      ? upstreamFactory(captured.length - 1)
+      ? upstreamFactory(captured.length - 1, init.signal)
       : new Response("data: ok\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
   };
 
   try {
     await run({ baseUrl, captured, storageDir, client: createRelayClient(baseUrl), relayHandlers });
   } finally {
+    relayHandlers.close();
     globalThis.fetch = originalFetch;
     await new Promise((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
@@ -643,15 +696,15 @@ test("concurrent conversations keep their own base", async () => {
 });
 
 test("a conversation keeps spares so an in-flight client is not stranded", async () => {
-  await withRelay({ relayKeepPerConversation: 5 }, async ({ client, storageDir }) => {
+  await withRelay({ relayKeepPerConversation: 10 }, async ({ client, storageDir }) => {
     const first = codexBody(4, "conv-x");
     const one = await client.send("s1", first);
 
-    // Four more turns, all while the client still believes in s1's snapshot -
+    // Nine more turns, all while the client still believes in s1's snapshot -
     // which is what happens when it has not finished streaming the responses.
     let previous = one;
     let previousBody = first;
-    for (const [index, turns] of [6, 8, 10, 12].entries()) {
+    for (const [index, turns] of [6, 8, 10, 12, 14, 16, 18, 20, 22].entries()) {
       const body = codexBody(turns, "conv-x");
       previous = await client.send(`s${index + 2}`, body, {
         base: baseFrom(previous.decoded, previousBody)
@@ -660,13 +713,13 @@ test("a conversation keeps spares so an in-flight client is not stranded", async
       assert.equal(previous.decoded.status, 200);
     }
 
-    // The original base must still work: five deep is the whole point.
-    const late = codexBody(14, "conv-x");
+    // The original base must still work: ten deep is the whole point.
+    const late = codexBody(24, "conv-x");
     const { decoded } = await client.send("s_late", late, { base: baseFrom(one.decoded, first) });
-    assert.equal(decoded.status, 200, "a base five turns old must still be usable");
+    assert.equal(decoded.status, 200, "a base ten turns old must still be usable");
 
     const kept = await readdir(join(storageDir, "snapshots"));
-    assert.ok(kept.length <= 6, `retention should stay bounded, found ${kept.length}`);
+    assert.ok(kept.length <= 11, `retention should stay bounded, found ${kept.length}`);
   });
 });
 
@@ -1154,5 +1207,369 @@ test("the delay probe stays silent, then answers", async () => {
     const body = await response.json();
     assert.equal(body.ok, true);
     assert.ok(Date.now() - startedAt >= 140);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// async start / wait / stream + keepalive + multi-MB zstd dictionary
+// ---------------------------------------------------------------------------
+
+test("async start/wait/stream splits slow upstream TTFB across short waits", async () => {
+  await withRelay(
+    { relayWaitTimeoutMs: 120, relayStreamKeepaliveMs: 0 },
+    async ({ client, relayHandlers }) => {
+      const body = codexBody(4, "conv-slow-ttfb");
+      const result = await client.send("slow-ttfb", body, { asyncFlow: true, waitTimeoutMs: 80 });
+      assert.equal(result.start.status, 202);
+      assert.equal(result.start.headers.get("cache-control"), "no-store");
+      assert.ok(result.waits.length >= 3, `expected >=3 wait polls across slow TTFB, got ${result.waits.length}`);
+      for (const poll of result.waits.slice(0, -1)) {
+        assert.equal(poll.status, 202);
+        assert.equal(poll.body.state, "pending");
+        assert.equal(poll.cacheControl, "no-store");
+      }
+      const ready = result.waits[result.waits.length - 1];
+      assert.equal(ready.status, 200);
+      assert.equal(ready.body.state, "ready");
+      assert.equal(ready.body.status, 200);
+      assert.ok(ready.body.ttfbMs >= 200);
+
+      assert.equal(result.response.status, 200);
+      assert.equal(result.response.headers.get("x-relay-upstream-status"), "200");
+      assert.ok(result.response.headers.get("x-relay-snapshot-id").startsWith("snap_"));
+      assert.equal(result.decoded.status, 200);
+      assert.equal(result.decoded.body, "data: slow-ok\n\n");
+      assert.equal(result.decoded.terminal.bodySha256, result.decoded.bodySha256);
+      assert.equal(relayHandlers.activeJobCount(), 0);
+    },
+    async () => {
+      await new Promise((resolve) => setTimeout(resolve, 260));
+      return new Response("data: slow-ok\n\n", {
+        status: 200,
+        headers: { "content-type": "text/event-stream" }
+      });
+    }
+  );
+});
+
+test("async stream emits encrypted keepalive frames during mid-stream silence", async () => {
+  await withRelay(
+    { relayWaitTimeoutMs: 500, relayStreamKeepaliveMs: 60 },
+    async ({ client }) => {
+      const result = await client.send("stream-keepalive", codexBody(2, "conv-ka"), {
+        asyncFlow: true,
+        waitTimeoutMs: 200
+      });
+      assert.equal(result.decoded.status, 200);
+      assert.equal(result.decoded.body, "data: part1\n\ndata: part2\n\n");
+      assert.ok(
+        result.decoded.keepaliveFrames >= 2,
+        `expected >=2 keepalive frames during 220ms pause, got ${result.decoded.keepaliveFrames}`
+      );
+      assert.equal(result.decoded.terminal.dataFrames, result.decoded.dataFrames);
+      assert.equal(result.decoded.terminal.bodySha256, result.decoded.bodySha256);
+    },
+    async () => {
+      const stream = new ReadableStream({
+        async start(controller) {
+          controller.enqueue(new TextEncoder().encode("data: part1\n\n"));
+          await new Promise((resolve) => setTimeout(resolve, 220));
+          controller.enqueue(new TextEncoder().encode("data: part2\n\n"));
+          controller.close();
+        }
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" }
+      });
+    }
+  );
+});
+
+test("async start/wait/stream preserves non-2xx upstream status and skips snapshotting", async () => {
+  await withRelay(
+    {},
+    async ({ client, relayHandlers }) => {
+      const result = await client.send("upstream-429", codexBody(2, "conv-429"), {
+        asyncFlow: true,
+        waitTimeoutMs: 200
+      });
+      assert.equal(result.waits[result.waits.length - 1].body.state, "ready");
+      assert.equal(result.waits[result.waits.length - 1].body.status, 429);
+      assert.equal(result.response.headers.get("x-relay-upstream-status"), "429");
+      assert.equal(result.response.headers.get("x-relay-snapshot-id"), null);
+      assert.equal(result.decoded.status, 429);
+      assert.equal(result.decoded.body, JSON.stringify({ error: { message: "rate limited" } }));
+      assert.equal((await relayHandlers.snapshotStats()).snapshots, 0);
+    },
+    async () =>
+      new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+        status: 429,
+        headers: { "content-type": "application/json" }
+      })
+  );
+});
+
+test("async wait surfaces upstream network failure as state=failed without retry storm", async () => {
+  await withRelay(
+    {},
+    async ({ client, relayHandlers }) => {
+      const result = await client.send("upstream-fail", codexBody(2, "conv-fail"), {
+        asyncFlow: true,
+        waitTimeoutMs: 200
+      });
+      const last = result.waits[result.waits.length - 1];
+      assert.equal(last.status, 200);
+      assert.equal(last.body.state, "failed");
+      assert.match(last.body.error.message, /connect ECONNREFUSED/);
+      assert.equal(relayHandlers.activeJobCount(), 0);
+    },
+    async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:443");
+    }
+  );
+});
+
+test("async start is idempotent and does not trigger duplicate upstream calls", async () => {
+  await withRelay(
+    {},
+    async ({ baseUrl, client, captured }) => {
+      const body = codexBody(2, "conv-idem");
+      const reqId = "idem-req";
+      const payload = zstdCompressSync(body);
+      const metadata = {
+        version: "v5",
+        method: "POST",
+        path: "/v1/responses",
+        targetUrl: TARGET_URL,
+        headers: { "content-type": "application/json" },
+        relayTransferEncoding: "zstd",
+        bodySize: body.length,
+        bodySha256: sha256Hex(body),
+        compressedBodySize: payload.length,
+        compressedBodySha256: sha256Hex(payload),
+        chunkCount: 1,
+        baseSnapshotId: ""
+      };
+      const envelope = encryptAesGcm(Buffer.from(JSON.stringify(metadata), "utf8"));
+      const auth = { "x-relay-secret": SECRET, "content-type": "application/json" };
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/relay/v5/request/init`, {
+            method: "POST",
+            headers: auth,
+            body: JSON.stringify({
+              requestId: reqId,
+              chunkCount: 1,
+              enc: {
+                alg: "aes-256-gcm",
+                keyId: "default",
+                iv: envelope.iv,
+                tag: envelope.tag,
+                ciphertext: envelope.ciphertext.toString("base64")
+              }
+            })
+          })
+        ).status,
+        202
+      );
+      const encChunk = encryptAesGcm(payload);
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/relay/v5/request/chunks/${reqId}/0`, {
+            method: "PUT",
+            headers: {
+              "x-relay-secret": SECRET,
+              "content-type": "application/octet-stream",
+              "x-chunk-iv": encChunk.iv,
+              "x-chunk-tag": encChunk.tag,
+              "x-chunk-size": String(encChunk.ciphertext.length),
+              "x-chunk-sha256": sha256Hex(encChunk.ciphertext)
+            },
+            body: encChunk.ciphertext
+          })
+        ).status,
+        202
+      );
+
+      const firstStart = await fetch(`${baseUrl}/relay/v5/request/start`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ requestId: reqId })
+      });
+      const secondStart = await fetch(`${baseUrl}/relay/v5/request/start`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ requestId: reqId })
+      });
+      assert.equal(firstStart.status, 202);
+      assert.equal(secondStart.status, 202);
+      assert.equal(captured.length, 1, "retrying /start must not duplicate upstream execution");
+
+      const wait = await fetch(`${baseUrl}/relay/v5/request/wait/${reqId}?timeoutMs=500`, {
+        headers: { "x-relay-secret": SECRET }
+      });
+      assert.equal((await wait.json()).state, "ready");
+      const stream = await fetch(`${baseUrl}/relay/v5/request/stream/${reqId}`, {
+        headers: { "x-relay-secret": SECRET }
+      });
+      assert.equal((await decodeRelayResponse(stream)).body, "data: once\n\n");
+      // Second stream attempt must fail cleanly (single consumer)
+      const secondStream = await fetch(`${baseUrl}/relay/v5/request/stream/${reqId}`, {
+        headers: { "x-relay-secret": SECRET }
+      });
+      assert.equal(secondStream.status, 404);
+      void client;
+    },
+    async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return new Response("data: once\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+  );
+});
+
+test("async cancel and idle timeout abort upstream and release jobs", async () => {
+  const seenSignals = [];
+  await withRelay(
+    { relayJobIdleTimeoutMs: 120 },
+    async ({ baseUrl, relayHandlers }) => {
+      async function uploadAndStart(reqId) {
+        const body = codexBody(2, `conv-${reqId}`);
+        const payload = zstdCompressSync(body);
+        const metadata = {
+          version: "v5",
+          method: "POST",
+          path: "/v1/responses",
+          targetUrl: TARGET_URL,
+          headers: { "content-type": "application/json" },
+          relayTransferEncoding: "zstd",
+          bodySize: body.length,
+          bodySha256: sha256Hex(body),
+          compressedBodySize: payload.length,
+          compressedBodySha256: sha256Hex(payload),
+          chunkCount: 1,
+          baseSnapshotId: ""
+        };
+        const envelope = encryptAesGcm(Buffer.from(JSON.stringify(metadata), "utf8"));
+        const auth = { "x-relay-secret": SECRET, "content-type": "application/json" };
+        await fetch(`${baseUrl}/relay/v5/request/init`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            requestId: reqId,
+            chunkCount: 1,
+            enc: {
+              alg: "aes-256-gcm",
+              keyId: "default",
+              iv: envelope.iv,
+              tag: envelope.tag,
+              ciphertext: envelope.ciphertext.toString("base64")
+            }
+          })
+        });
+        const encChunk = encryptAesGcm(payload);
+        await fetch(`${baseUrl}/relay/v5/request/chunks/${reqId}/0`, {
+          method: "PUT",
+          headers: {
+            "x-relay-secret": SECRET,
+            "content-type": "application/octet-stream",
+            "x-chunk-iv": encChunk.iv,
+            "x-chunk-tag": encChunk.tag,
+            "x-chunk-size": String(encChunk.ciphertext.length),
+            "x-chunk-sha256": sha256Hex(encChunk.ciphertext)
+          },
+          body: encChunk.ciphertext
+        });
+        const start = await fetch(`${baseUrl}/relay/v5/request/start`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ requestId: reqId })
+        });
+        assert.equal(start.status, 202);
+      }
+
+      // Explicit DELETE cancels upstream immediately
+      await uploadAndStart("explicit-cancel");
+      assert.equal(relayHandlers.activeJobCount(), 1);
+      const del = await fetch(`${baseUrl}/relay/v5/request/explicit-cancel`, {
+        method: "DELETE",
+        headers: { "x-relay-secret": SECRET }
+      });
+      assert.equal(del.status, 200);
+      assert.equal((await del.json()).cancelled, true);
+      assert.equal(seenSignals[0].aborted, true);
+      assert.equal(relayHandlers.activeJobCount(), 0);
+
+      // Abandoned job aborts automatically after relayJobIdleTimeoutMs
+      await uploadAndStart("abandoned-job");
+      assert.equal(relayHandlers.activeJobCount(), 1);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal(seenSignals[1].aborted, true);
+      assert.equal(relayHandlers.activeJobCount(), 0);
+    },
+    async (_idx, signal) => {
+      seenSignals.push(signal);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    }
+  );
+});
+
+test("async start returns 409 base_snapshot_unavailable if snapshot vanished mid-upload", async () => {
+  await withRelay({ relayAgyNativeEnabled: true }, async ({ client, storageDir }) => {
+    const body = Buffer.from(JSON.stringify({ model: "gemini-4-neon-high", input: "hello" }));
+    const cold = await client.send("start-409-cold", agyPayload(body), { ...agyRoute, asyncFlow: true });
+    const snapshotId = cold.response.headers.get("x-relay-snapshot-id");
+    const lost = await client.send("start-409-delta", agyPayload(body), {
+      ...agyRoute,
+      asyncFlow: true,
+      base: { snapshotId, dictionary: body },
+      beforeComplete: () => rm(join(storageDir, "agy", "snapshots", snapshotId, "body.bin"))
+    });
+    assert.equal(lost.init.status, 202);
+    assert.equal(lost.start.status, 409);
+    assert.equal(lost.startBody.error.code, "base_snapshot_unavailable");
+  });
+});
+
+test("4MB large-context zstd dictionary delta with scaled windowLog round-trips in a single chunk", async () => {
+  await withRelay({ relayAgyNativeEnabled: true }, async ({ client, captured }) => {
+    const chunks = [];
+    for (let i = 0; i < 1200; i += 1) {
+      chunks.push({ role: i % 2 === 0 ? "user" : "model", text: randomBytes(1550).toString("hex") });
+    }
+    const turn1 = Buffer.from(JSON.stringify({ model: "gemini-4-neon-high", contents: chunks }));
+    const turn2 = Buffer.from(
+      JSON.stringify({ model: "gemini-4-neon-high", contents: [...chunks, { role: "user", text: "follow up" }] })
+    );
+    assert.ok(turn1.length > 3_500_000, "test fixture should be >3.5MB");
+
+    const cold = await client.send("agy-4mb-1", agyPayload(turn1), {
+      path: "/agy",
+      targetUrl: "https://agy.invalid/agy",
+      chunkSize: 20 * 1024,
+      asyncFlow: true
+    });
+    const snapshotId = cold.response.headers.get("x-relay-snapshot-id");
+    assert.equal(cold.decoded.status, 200);
+    assert.ok(cold.chunks.length > 80, "cold 3.8MB upload should span many 20KiB chunks");
+
+    const delta = await client.send("agy-4mb-2", agyPayload(turn2), {
+      path: "/agy",
+      targetUrl: "https://agy.invalid/agy",
+      chunkSize: 20 * 1024,
+      asyncFlow: true,
+      base: { snapshotId, dictionary: turn1 },
+      zstdParams: {
+        [zlibConstants.ZSTD_c_compressionLevel]: 3,
+        [zlibConstants.ZSTD_c_windowLog]: 24,
+        [zlibConstants.ZSTD_c_hashLog]: 20
+      }
+    });
+    assert.equal(delta.decoded.status, 200);
+    assert.equal(delta.chunks.length, 1, `expected 1 chunk for 3.8MB delta, got ${delta.chunks.length}`);
+    assert.ok(delta.wireBytes < 2048, `expected <2KiB wire delta, got ${delta.wireBytes}`);
+    assert.deepEqual(captured[1].body, turn2);
   });
 });
